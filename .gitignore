@@ -14,7 +14,6 @@ yarn-error.log*
 .pnpm-debug.log*
 
 # Tauri frontend and generated platform files
-/dist/
 /dist-ssr/
 /gen/schemas/
 /gen/android/

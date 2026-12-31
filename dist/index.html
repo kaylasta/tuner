@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Songtune</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-icon" aria-hidden="true">
+            <i></i><i></i><i></i><i></i><i></i>
+          </span>
+          <span>SONGTUNE</span>
+        </div>
+      </header>
+
+      <section class="view home-view" id="homeView">
+        <div class="hero">
+          <p class="hero-kicker">Song guessing</p>
+          <h1>Think you know<br /><em>your music?</em></h1>
+        </div>
+        <div class="action-grid">
+          <article class="action-card">
+            <div class="card-heading">
+              <span class="card-icon">
+                <svg viewBox="0 0 24 24"><path d="M4 12h16M12 4v16" /></svg>
+              </span>
+              <h2>Create a room</h2>
+            </div>
+            <label>Player name
+              <input id="hostName" maxlength="18" autocomplete="nickname" placeholder="Your name" />
+            </label>
+            <div class="field-row">
+              <label>Rounds
+                <input id="roundCount" type="number" min="1" max="20" value="5" />
+              </label>
+              <label>Seconds
+                <input id="roundSeconds" type="number" min="10" max="180" value="30" />
+              </label>
+            </div>
+            <button class="primary-button" id="createRoomButton">Create room <span>→</span></button>
+          </article>
+
+          <article class="action-card">
+            <div class="card-heading">
+              <span class="card-icon dark">
+                <svg viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" /></svg>
+              </span>
+              <h2>Enter a room</h2>
+            </div>
+            <label>Player name
+              <input id="guestName" maxlength="18" autocomplete="nickname" placeholder="Your name" />
+            </label>
+            <label>Room code
+              <input id="roomCode" class="room-input" maxlength="6" autocapitalize="characters" placeholder="ABC123" />
+            </label>
+            <button class="primary-button orange" id="joinRoomButton">Join room <span>→</span></button>
+          </article>
+        </div>
+      </section>
+
+      <section class="view game-view hidden" id="gameView">
+        <aside class="sidebar">
+          <div class="room-line">
+            <span>
+              <small>ROOM</small>
+              <button class="code-button" id="copyCode" title="Copy room code">
+                <b id="roomCodeLabel">------</b>
+                <svg viewBox="0 0 24 24"><path d="M8 8h11v11H8zM5 16H4V5h11v1" /></svg>
+              </button>
+            </span>
+            <span class="live"><i></i> Live</span>
+          </div>
+          <div class="players-label"><span>PLAYERS</span><b id="playerCount">0</b></div>
+          <ul id="playerList"></ul>
+          <button class="leave-button" id="leaveButton">Leave room</button>
+        </aside>
+
+        <section class="round">
+          <header class="round-header">
+            <div>
+              <small id="roundKicker">NOW PLAYING</small>
+              <h2 id="roundTitle">Lobby</h2>
+            </div>
+            <button class="icon-button" id="soundButton" aria-label="Toggle sound">♪</button>
+          </header>
+
+          <div class="stage" id="stage">
+            <div class="record-wrap" id="recordWrap">
+              <div class="record"><span>♪</span></div>
+              <div class="stage-copy">
+                <h3 id="stageTitle">Waiting for the host</h3>
+                <p id="stageText"></p>
+              </div>
+            </div>
+            <div class="lobby-settings hidden" id="lobbySettings">
+              <label>Game mode
+                <select id="lobbyRoundType">
+                  <option value="classic">Classic - one DJ</option>
+                  <option value="everyone">Pass the mic - everyone picks</option>
+                </select>
+              </label>
+            </div>
+
+            <div class="pick-panel hidden" id="pickPanel">
+              <div class="pick-heading">
+                <span>Choose a song</span>
+                <small id="selectionCount"></small>
+              </div>
+              <div class="search-row">
+                <input id="trackSearch" placeholder="Search song or artist" />
+                <button id="trackSearchButton">Search</button>
+              </div>
+              <div id="trackResults" class="track-results"></div>
+            </div>
+          </div>
+
+          <footer class="bottom-bar">
+            <div id="guessHistory" class="guess-history"></div>
+            <form class="guess-form hidden" id="guessForm">
+              <input id="guessInput" maxlength="80" placeholder="Type your guess" />
+              <button type="submit" aria-label="Submit guess">→</button>
+            </form>
+            <button class="primary-button host-action hidden" id="hostAction">Continue</button>
+          </footer>
+        </section>
+      </section>
+    </main>
+    <div class="toast" id="toast"></div>
+    <script src="./app.js"></script>
+  </body>
+</html>

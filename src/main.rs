@@ -589,26 +589,18 @@ fn guest_send(state: &AppState, message: GuestMessage) {
 }
 
 #[tauri::command]
-fn sync_room(state: State<'_, AppState>) -> Result<(), String> {
-    let (is_host, player_id, player_name) = {
+fn sync_room(state: State<'_, AppState>) -> Result<RoomState, String> {
+    let (room, name) = {
         let game = state.game.lock().unwrap();
-        (
-            game.is_host,
-            game.player_id.clone(),
-            game.player_name.clone(),
-        )
+        (public_state(&game), game.player_name.clone())
     };
-    if is_host {
-        return Ok(());
+    if room.role == "guest" {
+        guest_send(&state, GuestMessage::Sync {
+            player_id: room.player_id.clone(),
+            player_name: name,
+        });
     }
-    guest_send(
-        &state,
-        GuestMessage::Sync {
-            player_id,
-            player_name,
-        },
-    );
-    Ok(())
+    Ok(room)
 }
 
 #[tauri::command]
