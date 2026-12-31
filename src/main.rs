@@ -1,4 +1,7 @@
-use iroh::{endpoint::presets, Endpoint, EndpointAddr, SecretKey};
+use iroh::{
+    endpoint::{presets, Connection},
+    Endpoint, EndpointAddr, SecretKey,
+};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -10,17 +13,17 @@ use std::{
 use tauri::{AppHandle, Emitter, State};
 
 const ALPN: &[u8] = b"songtune/room/2";
+const MAX_MESSAGE: usize = 1024 * 1024;
 
-fn now_ms() -> u128 {
+fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
-        .as_millis()
+        .as_millis() as u64
 }
 
 fn random_player_id() -> String {
-    let mut rng = rand::rng();
-    format!("{:x}{:016x}", now_ms(), rng.random::<u64>())
+    format!("{:x}{:016x}", now_ms(), rand::rng().random::<u64>())
 }
 
 fn random_code() -> String {
@@ -36,16 +39,35 @@ fn room_secret(code: &str) -> SecretKey {
     SecretKey::from_bytes(&digest.into())
 }
 
-fn room_addr(code: &str) -> EndpointAddr {
-    EndpointAddr::from(room_secret(code).public())
-}
-
 fn normalize(value: &str) -> String {
     value
         .to_lowercase()
         .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric())
+        .filter(|ch| ch.is_alphanumeric())
         .collect()
+}
+
+fn short_title(title: &str) -> &str {
+    let short = title.split(['(', '[']).next().unwrap_or(title);
+    let short = short.split(" - ").next().unwrap_or(short).trim();
+    if short.is_empty() { title } else { short }
+}
+
+/// Pictures come from other players, so only accept small base64 JPEGs.
+fn clean_avatar(avatar: Option<String>) -> Option<String> {
+    avatar.filter(|a| {
+        a.len() <= 16 * 1024
+            && a.strip_prefix("data:image/jpeg;base64,").is_some_and(|data| {
+                data.chars().all(|c| c.is_ascii_alphanumeric() || "+/=".contains(c))
+            })
+    })
+}
+
+/// Accepts the full title, or the title without "(feat. ...)" / " - Remastered" suffixes.
+fn title_matches(guess: &str, title: &str) -> bool {
+    let short = short_title(title);
+    let guess = normalize(guess);
+    !guess.is_empty() && (guess == normalize(title) || guess == normalize(short))
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -63,52 +85,55 @@ struct Player {
     score: i32,
     host: bool,
     correct: bool,
+    /// Points earned and time taken in the current round.
+    #[serde(default)]
+    gained: i32,
+    #[serde(default)]
+    guess_ms: Option<u64>,
+    /// Small JPEG data URL.
+    #[serde(default)]
+    avatar: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum RoundType {
+    #[default]
     Classic,
     Everyone,
 }
 
-impl Default for RoundType {
-    fn default() -> Self {
-        Self::Classic
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(tag = "phase", rename_all = "lowercase")]
 enum Phase {
+    #[default]
     Lobby,
     Choosing {
         chooser_id: String,
+        end_at: u64,
     },
     Collecting {
-        end_at: u128,
+        end_at: u64,
         submitted: Vec<String>,
     },
     Active {
         owner_id: String,
         track: Track,
-        end_at: u128,
-        duration: u128,
+        end_at: u64,
+        duration: u64,
         song_index: usize,
         song_count: usize,
     },
     Reveal {
+        owner_id: String,
+        owner_name: String,
         track: Track,
         song_index: usize,
         song_count: usize,
     },
     GameOver,
-}
-
-impl Default for Phase {
-    fn default() -> Self {
-        Self::Lobby
-    }
+    /// Guest side only: the host has gone.
+    Closed,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -120,6 +145,7 @@ struct Guess {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RoomState {
+    revision: u64,
     code: String,
     role: String,
     player_id: String,
@@ -130,35 +156,29 @@ struct RoomState {
     round_type: RoundType,
     phase: Phase,
     guesses: Vec<Guess>,
+    hangman: bool,
+    show_cover: bool,
+    hint: Option<String>,
+    now: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "kebab-case")]
 enum GuestMessage {
-    Join {
-        player: Player,
-    },
-    Leave {
-        player_id: String,
-    },
-    Sync {
-        player_id: String,
-        player_name: String,
-    },
-    ChooseTrack {
-        player_id: String,
-        track: Track,
-    },
-    Guess {
-        player_id: String,
-        guess: String,
-    },
+    Join { player: Player },
+    Leave { player_id: String },
+    Sync { player_id: String, player_name: String },
+    ChooseTrack { player_id: String, track: Track },
+    Guess { player_id: String, guess: String },
 }
 
+#[derive(Default)]
 struct Game {
+    revision: u64,
     is_host: bool,
     player_id: String,
     player_name: String,
+    player_avatar: Option<String>,
     code: String,
     players: Vec<Player>,
     round_index: usize,
@@ -168,92 +188,575 @@ struct Game {
     phase: Phase,
     guesses: Vec<Guess>,
     submitted: HashMap<String, Track>,
+    queue: Vec<(String, Track)>,
+    timer: u64,
+    hangman: bool,
+    show_cover: bool,
+    /// Scores of players who left, by lower-case name.
+    departed: HashMap<String, i32>,
 }
 
-impl Default for Game {
-    fn default() -> Self {
-        Self {
-            is_host: false,
-            player_id: String::new(),
-            player_name: String::new(),
-            code: String::new(),
-            players: Vec::new(),
-            round_index: 0,
-            round_count: 5,
-            round_seconds: 30,
-            round_type: RoundType::Classic,
-            phase: Phase::Lobby,
-            guesses: Vec::new(),
-            submitted: HashMap::new(),
+impl Game {
+    fn snapshot(&self) -> RoomState {
+        RoomState {
+            revision: self.revision,
+            code: self.code.clone(),
+            role: if self.is_host { "host" } else { "guest" }.into(),
+            player_id: self.player_id.clone(),
+            players: self.players.clone(),
+            round_index: self.round_index,
+            round_count: self.round_count,
+            round_seconds: self.round_seconds,
+            round_type: self.round_type,
+            phase: self.visible_phase(),
+            guesses: self.guesses.clone(),
+            hangman: self.hangman,
+            show_cover: self.show_cover,
+            hint: self.hint(),
+            now: now_ms(),
+        }
+    }
+
+    /// The answer never leaves the host while a song is being guessed.
+    fn visible_phase(&self) -> Phase {
+        let mut phase = self.phase.clone();
+        if let (true, Phase::Active { track, .. }) = (self.is_host, &mut phase) {
+            track.title.clear();
+            track.artist.clear();
+            if !self.show_cover {
+                track.cover_url = None;
+            }
+        }
+        phase
+    }
+
+    /// Hangman hint: letters appear over the round, never more than 60% of them.
+    fn hint(&self) -> Option<String> {
+        let Phase::Active { track, end_at, duration, .. } = &self.phase else {
+            return None;
+        };
+        if !self.is_host || !self.hangman {
+            return None;
+        }
+        let mut order: Vec<usize> = short_title(&track.title)
+            .chars()
+            .enumerate()
+            .filter(|(_, c)| c.is_alphanumeric())
+            .map(|(i, _)| i)
+            .collect();
+        order.sort_by_key(|i| Sha256::digest(format!("{end_at}:{i}")).to_vec());
+        let elapsed = duration.saturating_sub(end_at.saturating_sub(now_ms()));
+        let progress = (elapsed as f64 / (*duration).max(1) as f64 / 0.85).min(1.0);
+        let shown = ((order.len() * 3 / 5) as f64 * progress) as usize;
+        let hidden = &order[shown..];
+        Some(
+            short_title(&track.title)
+                .chars()
+                .enumerate()
+                .map(|(i, c)| if hidden.contains(&i) { '_' } else { c })
+                .collect(),
+        )
+    }
+
+    /// Guest side: show the host's update as sent. Rebuilding it here would lose
+    /// what only the host can work out (the hint and the host's clock).
+    fn as_guest(&self, mut update: RoomState) -> RoomState {
+        update.role = "guest".into();
+        update.player_id = self.player_id.clone();
+        update
+    }
+
+    /// Guest side: take the host's state, ignoring anything that arrives out of order.
+    fn apply(&mut self, room: &RoomState) -> bool {
+        if room.revision < self.revision {
+            return false;
+        }
+        self.revision = room.revision;
+        self.players = room.players.clone();
+        self.round_index = room.round_index;
+        self.round_count = room.round_count;
+        self.round_seconds = room.round_seconds;
+        self.round_type = room.round_type;
+        self.phase = room.phase.clone();
+        self.guesses = room.guesses.clone();
+        self.hangman = room.hangman;
+        self.show_cover = room.show_cover;
+        true
+    }
+
+    fn add_player(&mut self, id: String, name: String) {
+        if self.players.iter().any(|p| p.id == id) {
+            return;
+        }
+        let base: String = name.trim().chars().take(18).collect();
+        let mut name = base.clone();
+        let mut number = 2;
+        while self.players.iter().any(|p| p.name.to_lowercase() == name.to_lowercase()) {
+            name = format!("{base} {number}");
+            number += 1;
+        }
+        let score = self.departed.remove(&name.to_lowercase()).unwrap_or(0);
+        self.players.push(Player { id, name, score, host: false, correct: false, gained: 0, guess_ms: None, avatar: None });
+    }
+
+    /// Removes a player and unsticks the round if the game was waiting on them.
+    fn remove_player(&mut self, id: &str) {
+        if let Some(p) = self.players.iter().find(|p| p.id == id) {
+            self.departed.insert(p.name.to_lowercase(), p.score);
+        }
+        self.players.retain(|p| p.id != id);
+        self.submitted.remove(id);
+        match &mut self.phase {
+            Phase::Choosing { chooser_id, .. } if chooser_id == id => self.begin_choice(),
+            Phase::Collecting { submitted, .. } => {
+                submitted.retain(|s| s != id);
+                if !self.submitted.is_empty() && self.submitted.len() >= self.players.len() {
+                    self.start_queue();
+                }
+            }
+            Phase::Active { .. } => self.reveal_if_all_correct(),
+            _ => {}
+        }
+    }
+
+    fn reset_round(&mut self) {
+        self.guesses.clear();
+        self.players.iter_mut().for_each(|p| {
+            p.correct = false;
+            p.gained = 0;
+            p.guess_ms = None;
+        });
+    }
+
+    fn begin_round(&mut self) {
+        if self.round_type == RoundType::Everyone {
+            self.begin_collecting();
+        } else {
+            self.begin_choice();
+        }
+    }
+
+    fn begin_choice(&mut self) {
+        if self.round_index >= self.round_count || self.players.is_empty() {
+            self.phase = Phase::GameOver;
+            return;
+        }
+        self.reset_round();
+        let chooser_id = self.players[self.round_index % self.players.len()].id.clone();
+        let end_at = now_ms() + self.round_seconds.max(60) * 1000;
+        self.phase = Phase::Choosing { chooser_id, end_at };
+    }
+
+    fn begin_collecting(&mut self) {
+        if self.round_index >= self.round_count {
+            self.phase = Phase::GameOver;
+            return;
+        }
+        self.submitted.clear();
+        self.reset_round();
+        self.phase = Phase::Collecting {
+            end_at: now_ms() + self.round_seconds * 1000,
+            submitted: Vec::new(),
+        };
+    }
+
+    fn choose(&mut self, player_id: String, track: Track) {
+        if !self.players.iter().any(|p| p.id == player_id) {
+            return;
+        }
+        match &mut self.phase {
+            Phase::Choosing { chooser_id, .. } if *chooser_id == player_id => {
+                self.start_track(player_id, track, 0, 1);
+            }
+            Phase::Collecting { submitted, .. } => {
+                if !self.submitted.contains_key(&player_id) {
+                    submitted.push(player_id.clone());
+                    self.submitted.insert(player_id, track);
+                    if self.submitted.len() >= self.players.len() {
+                        self.start_queue();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Fixes the song order once, so no song is repeated or skipped.
+    fn start_queue(&mut self) {
+        self.queue = self
+            .players
+            .iter()
+            .filter_map(|p| self.submitted.get(&p.id).map(|t| (p.id.clone(), t.clone())))
+            .collect();
+        self.play_queued(0);
+    }
+
+    fn play_queued(&mut self, index: usize) {
+        match self.queue.get(index).cloned() {
+            Some((owner, track)) => self.start_track(owner, track, index, self.queue.len()),
+            None => {
+                self.round_index += 1;
+                self.begin_collecting();
+            }
+        }
+    }
+
+    fn start_track(&mut self, owner_id: String, track: Track, song_index: usize, song_count: usize) {
+        self.reset_round();
+        let duration = self.round_seconds * 1000;
+        self.phase = Phase::Active {
+            owner_id,
+            track,
+            end_at: now_ms() + duration,
+            duration,
+            song_index,
+            song_count,
+        };
+    }
+
+    fn guess(&mut self, player_id: String, guess: String) {
+        let Phase::Active { owner_id, track, end_at, duration, .. } = &self.phase else {
+            return;
+        };
+        let now = now_ms();
+        if player_id == *owner_id || now >= *end_at {
+            return;
+        }
+        let correct = title_matches(&guess, &track.title);
+        let ratio = (*end_at - now) as f64 / (*duration).max(1) as f64;
+        let elapsed = duration.saturating_sub(*end_at - now);
+        let Some(player) = self.players.iter_mut().find(|p| p.id == player_id) else {
+            return;
+        };
+        if player.correct {
+            return;
+        }
+        if correct {
+            player.correct = true;
+            player.gained = 100 + (900.0 * ratio) as i32;
+            player.guess_ms = Some(elapsed);
+            player.score += player.gained;
+        }
+        let entry = Guess {
+            player_name: player.name.clone(),
+            // Don't leak the answer to players who are still guessing.
+            text: if correct { "Got it!".into() } else { guess.chars().take(100).collect() },
+            correct,
+        };
+        self.guesses.insert(0, entry);
+        self.guesses.truncate(50);
+        self.reveal_if_all_correct();
+    }
+
+    fn reveal_if_all_correct(&mut self) {
+        let Phase::Active { owner_id, .. } = &self.phase else {
+            return;
+        };
+        let mut others = self.players.iter().filter(|p| p.id != *owner_id).peekable();
+        if others.peek().is_some() && others.all(|p| p.correct) {
+            self.reveal();
+        }
+    }
+
+    fn reveal(&mut self) {
+        let Phase::Active { owner_id, track, song_index, song_count, .. } = self.phase.clone() else {
+            return;
+        };
+        let correct = self.players.iter().filter(|p| p.correct).count() as i32;
+        if let Some(owner) = self.players.iter_mut().find(|p| p.id == owner_id) {
+            owner.gained = correct * 50;
+            owner.score += owner.gained;
+        }
+        let owner_name = self
+            .players
+            .iter()
+            .find(|p| p.id == owner_id)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "A player who left".into());
+        self.phase = Phase::Reveal { owner_id, owner_name, track, song_index, song_count };
+    }
+
+    fn next(&mut self) {
+        let Phase::Reveal { song_index, .. } = self.phase else {
+            return;
+        };
+        if self.round_type == RoundType::Everyone {
+            self.play_queued(song_index + 1);
+        } else {
+            self.round_index += 1;
+            self.begin_choice();
+        }
+    }
+
+    fn deadline(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Active { end_at, .. }
+            | Phase::Collecting { end_at, .. }
+            | Phase::Choosing { end_at, .. } => Some(end_at),
+            _ => None,
+        }
+    }
+
+    fn expire(&mut self) {
+        match self.phase {
+            Phase::Active { .. } => self.reveal(),
+            Phase::Collecting { .. } => self.start_queue(),
+            Phase::Choosing { .. } => {
+                // The chooser is away: skip their turn.
+                self.round_index += 1;
+                self.begin_choice();
+            }
+            _ => {}
         }
     }
 }
 
+type Peers = Arc<Mutex<HashMap<String, Connection>>>;
+type Emit = Arc<dyn Fn(RoomState) + Send + Sync>;
+
+#[derive(Clone)]
+struct Room {
+    game: Arc<Mutex<Game>>,
+    peers: Peers,
+    emit: Emit,
+}
+
+#[derive(Default)]
 struct AppState {
     game: Arc<Mutex<Game>>,
-    peers: Arc<Mutex<HashMap<String, iroh::endpoint::Connection>>>,
-    guest: Arc<Mutex<Option<iroh::endpoint::Connection>>>,
+    peers: Peers,
+    guest: Mutex<Option<Connection>>,
+    // Must be kept alive (and closed on leave) for the whole time we are in a room.
+    endpoint: Mutex<Option<Endpoint>>,
 }
 
-impl Default for AppState {
-    fn default() -> Self {
-        Self {
-            game: Arc::new(Mutex::new(Game::default())),
-            peers: Arc::new(Mutex::new(HashMap::new())),
-            guest: Arc::new(Mutex::new(None)),
+impl AppState {
+    fn room(&self, app: &AppHandle) -> Room {
+        let app = app.clone();
+        Room {
+            game: self.game.clone(),
+            peers: self.peers.clone(),
+            emit: Arc::new(move |state| {
+                let _ = app.emit("room-state", state);
+            }),
         }
     }
 }
 
-fn public_state(game: &Game) -> RoomState {
-    RoomState {
-        code: game.code.clone(),
-        role: if game.is_host { "host" } else { "guest" }.into(),
-        player_id: game.player_id.clone(),
-        players: game.players.clone(),
-        round_index: game.round_index,
-        round_count: game.round_count,
-        round_seconds: game.round_seconds,
-        round_type: game.round_type,
-        phase: game.phase.clone(),
-        guesses: game.guesses.clone(),
+async fn send(connection: Connection, payload: String) {
+    if let Ok((mut stream, _)) = connection.open_bi().await {
+        let _ = stream.write_all(payload.as_bytes()).await;
+        let _ = stream.finish();
     }
 }
 
-async fn send_connection(connection: iroh::endpoint::Connection, payload: String) {
-    if let Ok(mut stream) = connection.open_bi().await {
-        let _ = stream.0.write_all(payload.as_bytes()).await;
-        let _ = stream.0.finish();
+async fn receive(connection: &Connection) -> Option<Vec<u8>> {
+    loop {
+        let (_, mut stream) = connection.accept_bi().await.ok()?;
+        if let Ok(bytes) = stream.read_to_end(MAX_MESSAGE).await {
+            return Some(bytes);
+        }
     }
 }
 
-fn emit_state(app: &AppHandle, state: &RoomState) {
-    let _ = app.emit("room-state", state);
-}
-
-fn broadcast(_app: &AppHandle, state: &AppState) {
-    let payload = {
-        let game = state.game.lock().unwrap();
-        serde_json::to_string(&public_state(&game)).unwrap_or_default()
+/// Host side: send the new state to every guest and to our own window.
+fn publish(room: &Room) -> RoomState {
+    let (state, new_deadline) = {
+        let mut game = room.game.lock().unwrap();
+        game.revision += 1;
+        let deadline = game.deadline().filter(|end| *end != game.timer);
+        if let Some(end) = deadline {
+            game.timer = end;
+        }
+        (game.snapshot(), deadline)
     };
-    broadcast_payload(&state.peers, payload);
+    let payload = serde_json::to_string(&state).unwrap_or_default();
+    for connection in room.peers.lock().unwrap().values() {
+        tauri::async_runtime::spawn(send(connection.clone(), payload.clone()));
+    }
+    (room.emit)(state.clone());
+    if let Some(end) = new_deadline {
+        let room = room.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut sent = room.game.lock().unwrap().hint();
+            loop {
+                let wait = end.saturating_sub(now_ms()).min(500);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                let (done, changed) = {
+                    let mut game = room.game.lock().unwrap();
+                    if game.deadline() != Some(end) {
+                        return;
+                    }
+                    if now_ms() >= end {
+                        game.expire();
+                        (true, true)
+                    } else {
+                        let hint = game.hint();
+                        let changed = hint != sent;
+                        sent = hint;
+                        (false, changed)
+                    }
+                };
+                if changed {
+                    publish(&room);
+                }
+                if done {
+                    return;
+                }
+            }
+        });
+    }
+    state
 }
 
-fn broadcast_payload(
-    peers: &Arc<Mutex<HashMap<String, iroh::endpoint::Connection>>>,
-    payload: String,
-) {
-    let connections = peers.lock().unwrap().values().cloned().collect::<Vec<_>>();
-    for connection in connections {
-        tauri::async_runtime::spawn(send_connection(connection, payload.clone()));
+async fn serve(room: Room, endpoint: Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        let room = room.clone();
+        tauri::async_runtime::spawn(async move {
+            let Ok(accepting) = incoming.accept() else { return };
+            let Ok(connection) = accepting.await else { return };
+            let key = connection.remote_id().to_string();
+            room.peers.lock().unwrap().insert(key.clone(), connection.clone());
+            // The player this connection belongs to; later messages can't speak for others.
+            let mut id: Option<String> = None;
+            while let Some(bytes) = receive(&connection).await {
+                let Ok(message) = serde_json::from_slice::<GuestMessage>(&bytes) else {
+                    continue;
+                };
+                {
+                    let mut game = room.game.lock().unwrap();
+                    match message {
+                        GuestMessage::Join { player } => {
+                            let own = id.get_or_insert(player.id).clone();
+                            game.add_player(own.clone(), player.name);
+                            if let Some(joined) = game.players.iter_mut().find(|p| p.id == own) {
+                                joined.avatar = clean_avatar(player.avatar);
+                            }
+                        }
+                        GuestMessage::Sync { player_id, player_name } => {
+                            let own = id.get_or_insert(player_id).clone();
+                            game.add_player(own, player_name);
+                        }
+                        GuestMessage::Leave { .. } => break,
+                        GuestMessage::ChooseTrack { track, .. } => {
+                            if let Some(own) = &id {
+                                game.choose(own.clone(), track);
+                            }
+                        }
+                        GuestMessage::Guess { guess, .. } => {
+                            if let Some(own) = &id {
+                                game.guess(own.clone(), guess);
+                            }
+                        }
+                    }
+                }
+                publish(&room);
+            }
+            // Only now is the guest gone.
+            room.peers.lock().unwrap().remove(&key);
+            if let Some(id) = id {
+                room.game.lock().unwrap().remove_player(&id);
+                publish(&room);
+            }
+        });
+    }
+}
+
+/// Guest side: connect, join, and keep applying the host's updates.
+async fn connect_guest(
+    room: Room,
+    endpoint: &Endpoint,
+    address: EndpointAddr,
+) -> Result<(Connection, RoomState), String> {
+    let timeout = Duration::from_secs(15);
+    let connection = tokio::time::timeout(timeout, endpoint.connect(address, ALPN))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .ok_or("Room not found. Check the code and try again.")?;
+    let player = {
+        let game = room.game.lock().unwrap();
+        Player {
+            id: game.player_id.clone(),
+            name: game.player_name.clone(),
+            score: 0,
+            host: false,
+            correct: false,
+            gained: 0,
+            guess_ms: None,
+            avatar: game.player_avatar.clone(),
+        }
+    };
+    let join = serde_json::to_string(&GuestMessage::Join { player }).map_err(|e| e.to_string())?;
+    send(connection.clone(), join).await;
+    let bytes = tokio::time::timeout(timeout, receive(&connection))
+        .await
+        .ok()
+        .flatten()
+        .ok_or("Timed out while joining the room.")?;
+    let first: RoomState =
+        serde_json::from_slice(&bytes).map_err(|_| "Host did not return a valid room state.")?;
+    let joined = {
+        let mut game = room.game.lock().unwrap();
+        game.apply(&first);
+        game.as_guest(first)
+    };
+    let listener = connection.clone();
+    let code = joined.code.clone();
+    tauri::async_runtime::spawn(async move {
+        while let Some(bytes) = receive(&listener).await {
+            let Ok(update) = serde_json::from_slice::<RoomState>(&bytes) else {
+                continue;
+            };
+            let state = {
+                let mut game = room.game.lock().unwrap();
+                // Stop if we have left or moved to another room.
+                if game.code != update.code {
+                    return;
+                }
+                if !game.apply(&update) {
+                    continue;
+                }
+                game.as_guest(update)
+            };
+            (room.emit)(state);
+        }
+        // The connection ended. If we didn't leave on purpose, the host has gone.
+        let closed = {
+            let mut game = room.game.lock().unwrap();
+            if game.code != code {
+                return;
+            }
+            game.phase = Phase::Closed;
+            game.snapshot()
+        };
+        (room.emit)(closed);
+    });
+    Ok((connection, joined))
+}
+
+/// Leaves whatever room we are in and shuts its networking down.
+async fn disconnect(state: &AppState) {
+    let guest = state.guest.lock().unwrap().take();
+    let endpoint = state.endpoint.lock().unwrap().take();
+    let player_id = state.game.lock().unwrap().player_id.clone();
+    *state.game.lock().unwrap() = Game::default();
+    state.peers.lock().unwrap().clear();
+    if let Some(connection) = guest {
+        let leave = serde_json::to_string(&GuestMessage::Leave { player_id }).unwrap_or_default();
+        send(connection, leave).await;
+    }
+    if let Some(endpoint) = endpoint {
+        endpoint.close().await;
     }
 }
 
 #[tauri::command]
-fn create_room(
+async fn create_room(
     app: AppHandle,
     state: State<'_, AppState>,
     name: String,
+    avatar: Option<String>,
     rounds: usize,
     seconds: u64,
     round_type: Option<RoundType>,
@@ -262,213 +765,35 @@ fn create_room(
     if name.is_empty() {
         return Err("Enter a player name.".into());
     }
+    disconnect(&state).await;
     let code = random_code();
+    let endpoint = Endpoint::builder(presets::N0)
+        .secret_key(room_secret(&code))
+        .alpns(vec![ALPN.to_vec()])
+        .bind()
+        .await
+        .map_err(|e| e.to_string())?;
+    // Wait until we are reachable before showing the code.
+    let _ = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await;
     let player_id = random_player_id();
-    let mut game = state.game.lock().unwrap();
-    game.is_host = true;
-    game.player_id = player_id.clone();
-    game.player_name = name.clone();
-    game.code = code.clone();
-    game.round_count = rounds.clamp(1, 20);
-    game.round_seconds = seconds.clamp(10, 180);
-    game.round_type = round_type.unwrap_or_default();
-    game.players = vec![Player {
-        id: player_id,
-        name,
-        score: 0,
-        host: true,
-        correct: false,
-    }];
-    game.phase = Phase::Lobby;
-    let room = public_state(&game);
-    drop(game);
-
-    let code_for_endpoint = code.clone();
-    let app_for_accept = app.clone();
-    let game_for_accept = state.game.clone();
-    let peers_for_accept = state.peers.clone();
-    tauri::async_runtime::spawn(async move {
-        let endpoint = match Endpoint::builder(presets::N0)
-            .secret_key(room_secret(&code_for_endpoint))
-            .alpns(vec![ALPN.to_vec()])
-            .bind()
-            .await
-        {
-            Ok(endpoint) => endpoint,
-            Err(error) => {
-                let _ = app_for_accept.emit("room-error", error.to_string());
-                return;
-            }
+    {
+        let mut game = state.game.lock().unwrap();
+        *game = Game {
+            is_host: true,
+            player_id: player_id.clone(),
+            player_name: name.clone(),
+            code,
+            round_count: rounds.clamp(1, 20),
+            round_seconds: seconds.clamp(10, 180),
+            round_type: round_type.unwrap_or_default(),
+            players: vec![Player { id: player_id, name, score: 0, host: true, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar) }],
+            ..Game::default()
         };
-
-        loop {
-            let Some(incoming) = endpoint.accept().await else {
-                break;
-            };
-            let app = app_for_accept.clone();
-            let game_for_accept = game_for_accept.clone();
-            let peers_for_accept = peers_for_accept.clone();
-            tauri::async_runtime::spawn(async move {
-                if let Ok(accepting) = incoming.accept() {
-                    if let Ok(connection) = accepting.await {
-                        let remote_key = connection.remote_id().to_string();
-                        peers_for_accept
-                            .lock()
-                            .unwrap()
-                            .insert(remote_key.clone(), connection.clone());
-                        loop {
-                            let Ok(mut stream) = connection.accept_bi().await else {
-                                break;
-                            };
-                            let Ok(bytes) = stream.1.read_to_end(64 * 1024).await else {
-                                continue;
-                            };
-                            if let Ok(message) = serde_json::from_slice::<GuestMessage>(&bytes) {
-                                match message {
-                                    GuestMessage::Join { player } => {
-                                        let mut game = game_for_accept.lock().unwrap();
-                                        if !game.players.iter().any(|item| item.id == player.id) {
-                                            game.players.push(player);
-                                        }
-                                        let room = public_state(&game);
-                                        drop(game);
-                                        let payload =
-                                            serde_json::to_string(&room).unwrap_or_default();
-                                        tauri::async_runtime::spawn(send_connection(
-                                            connection.clone(),
-                                            payload.clone(),
-                                        ));
-                                        let peers = peers_for_accept
-                                            .lock()
-                                            .unwrap()
-                                            .values()
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        for peer in peers {
-                                            tauri::async_runtime::spawn(send_connection(
-                                                peer,
-                                                payload.clone(),
-                                            ));
-                                        }
-                                        emit_state(&app, &room);
-                                    }
-                                    GuestMessage::Leave { player_id } => {
-                                        let mut game = game_for_accept.lock().unwrap();
-                                        game.players.retain(|player| player.id != player_id);
-                                        let room = public_state(&game);
-                                        drop(game);
-                                        let payload =
-                                            serde_json::to_string(&room).unwrap_or_default();
-                                        let peers = peers_for_accept
-                                            .lock()
-                                            .unwrap()
-                                            .values()
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        for peer in peers {
-                                            tauri::async_runtime::spawn(send_connection(
-                                                peer,
-                                                payload.clone(),
-                                            ));
-                                        }
-                                        emit_state(&app, &room);
-                                    }
-                                    GuestMessage::Sync {
-                                        player_id,
-                                        player_name,
-                                    } => {
-                                        let mut game = game_for_accept.lock().unwrap();
-                                        if !game.players.iter().any(|item| item.id == player_id) {
-                                            game.players.push(Player {
-                                                id: player_id,
-                                                name: player_name,
-                                                score: 0,
-                                                host: false,
-                                                correct: false,
-                                            });
-                                        }
-                                        let room = public_state(&game);
-                                        drop(game);
-                                        let payload =
-                                            serde_json::to_string(&room).unwrap_or_default();
-                                        let peers = peers_for_accept
-                                            .lock()
-                                            .unwrap()
-                                            .values()
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        for peer in peers {
-                                            tauri::async_runtime::spawn(send_connection(
-                                                peer,
-                                                payload.clone(),
-                                            ));
-                                        }
-                                        emit_state(&app, &room);
-                                    }
-                                    GuestMessage::ChooseTrack { player_id, track } => {
-                                        let mut game = game_for_accept.lock().unwrap();
-                                        match &game.phase {
-                                            Phase::Choosing { chooser_id }
-                                                if *chooser_id == player_id =>
-                                            {
-                                                start_track(&mut game, track, player_id, 0, 1);
-                                            }
-                                            Phase::Collecting { .. } => {
-                                                submit_track(&mut game, player_id, track);
-                                            }
-                                            _ => {}
-                                        }
-                                        let room = public_state(&game);
-                                        drop(game);
-                                        let payload =
-                                            serde_json::to_string(&room).unwrap_or_default();
-                                        let peers = peers_for_accept
-                                            .lock()
-                                            .unwrap()
-                                            .values()
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        for peer in peers {
-                                            tauri::async_runtime::spawn(send_connection(
-                                                peer,
-                                                payload.clone(),
-                                            ));
-                                        }
-                                        emit_state(&app, &room);
-                                    }
-                                    GuestMessage::Guess { player_id, guess } => {
-                                        let mut game = game_for_accept.lock().unwrap();
-                                        process_game_guess(&mut game, player_id, guess);
-                                        let room = public_state(&game);
-                                        drop(game);
-                                        let payload =
-                                            serde_json::to_string(&room).unwrap_or_default();
-                                        let peers = peers_for_accept
-                                            .lock()
-                                            .unwrap()
-                                            .values()
-                                            .cloned()
-                                            .collect::<Vec<_>>();
-                                        for peer in peers {
-                                            tauri::async_runtime::spawn(send_connection(
-                                                peer,
-                                                payload.clone(),
-                                            ));
-                                        }
-                                        emit_state(&app, &room);
-                                    }
-                                }
-                            }
-                            peers_for_accept.lock().unwrap().remove(&remote_key);
-                        }
-                    }
-                }
-            });
-        }
-    });
-
-    emit_state(&app, &room);
-    Ok(room)
+    }
+    *state.endpoint.lock().unwrap() = Some(endpoint.clone());
+    let room = state.room(&app);
+    tauri::async_runtime::spawn(serve(room.clone(), endpoint));
+    Ok(publish(&room))
 }
 
 #[tauri::command]
@@ -476,6 +801,7 @@ async fn join_room(
     app: AppHandle,
     state: State<'_, AppState>,
     name: String,
+    avatar: Option<String>,
     code: String,
 ) -> Result<RoomState, String> {
     let name = name.trim().to_string();
@@ -483,135 +809,66 @@ async fn join_room(
     if name.is_empty() || code.len() != 6 {
         return Err("Enter a name and 6-character room code.".into());
     }
-    let player_id = random_player_id();
+    disconnect(&state).await;
     {
         let mut game = state.game.lock().unwrap();
-        game.is_host = false;
-        game.player_id = player_id.clone();
-        game.player_name = name.clone();
+        game.player_id = random_player_id();
+        game.player_name = name;
+        game.player_avatar = clean_avatar(avatar);
         game.code = code.clone();
     }
-
     let endpoint = Endpoint::builder(presets::N0)
         .bind()
         .await
-        .map_err(|error| error.to_string())?;
-    let connection = endpoint
-        .connect(room_addr(&code), ALPN)
-        .await
-        .map_err(|_| "Room not found. Check the code and try again.".to_string())?;
-
-    let player = Player {
-        id: player_id.clone(),
-        name: name.clone(),
-        score: 0,
-        host: false,
-        correct: false,
-    };
-    let join =
-        serde_json::to_string(&GuestMessage::Join { player }).map_err(|error| error.to_string())?;
-    send_connection(connection.clone(), join).await;
-
-    *state.guest.lock().unwrap() = Some(connection.clone());
-
-    let mut first_room = tokio::time::timeout(Duration::from_secs(10), connection.accept_bi())
-        .await
-        .map_err(|_| {
-            "Timed out while joining the room. Check the room code and try again.".to_string()
-        })?
-        .map_err(|error| format!("Could not join the room: {error}"))?;
-    let bytes = first_room
-        .1
-        .read_to_end(64 * 1024)
-        .await
-        .map_err(|error| format!("Could not read the room state: {error}"))?;
-    let room = serde_json::from_slice::<RoomState>(&bytes)
-        .map_err(|_| "Host did not return a valid room state.".to_string())?;
-    {
-        let mut game = state.game.lock().unwrap();
-        game.players = room.players.clone();
-        game.round_index = room.round_index;
-        game.round_count = room.round_count;
-        game.round_seconds = room.round_seconds;
-        game.round_type = room.round_type;
-        game.phase = room.phase.clone();
-        game.guesses = room.guesses.clone();
-    }
-    let receive_app = app.clone();
-    let receive_game = state.game.clone();
-    let sync_connection = connection.clone();
-    tauri::async_runtime::spawn(async move {
-        loop {
-            let Ok(mut stream) = connection.accept_bi().await else {
-                break;
-            };
-            let Ok(bytes) = stream.1.read_to_end(64 * 1024).await else {
-                continue;
-            };
-            if let Ok(room) = serde_json::from_slice::<RoomState>(&bytes) {
-                let mut game = receive_game.lock().unwrap();
-                game.players = room.players.clone();
-                game.round_index = room.round_index;
-                game.round_count = room.round_count;
-                game.round_seconds = room.round_seconds;
-                game.round_type = room.round_type;
-                game.phase = room.phase.clone();
-                game.guesses = room.guesses.clone();
-                drop(game);
-                let mut guest_room = room;
-                guest_room.role = "guest".into();
-                guest_room.player_id = receive_game.lock().unwrap().player_id.clone();
-                emit_state(&receive_app, &guest_room);
-            }
-        }
-    });
-    tauri::async_runtime::spawn(send_connection(
-        sync_connection,
-        serde_json::to_string(&GuestMessage::Sync {
-            player_id: player_id.clone(),
-            player_name: name.clone(),
-        })
-        .unwrap_or_default(),
-    ));
-
-    let room = {
-        let game = state.game.lock().unwrap();
-        public_state(&game)
-    };
-    Ok(room)
+        .map_err(|e| e.to_string())?;
+    let address = EndpointAddr::from(room_secret(&code).public());
+    let (connection, joined) = connect_guest(state.room(&app), &endpoint, address).await?;
+    *state.guest.lock().unwrap() = Some(connection);
+    *state.endpoint.lock().unwrap() = Some(endpoint);
+    Ok(joined)
 }
 
 fn guest_send(state: &AppState, message: GuestMessage) {
     let payload = serde_json::to_string(&message).unwrap_or_default();
     if let Some(connection) = state.guest.lock().unwrap().clone() {
-        tauri::async_runtime::spawn(send_connection(connection, payload));
+        tauri::async_runtime::spawn(send(connection, payload));
     }
 }
 
 #[tauri::command]
-fn sync_room(state: State<'_, AppState>) -> Result<RoomState, String> {
-    let (room, name) = {
+fn sync_room(state: State<'_, AppState>) -> Result<(), String> {
+    let (is_host, player_id, player_name) = {
         let game = state.game.lock().unwrap();
-        (public_state(&game), game.player_name.clone())
+        (game.is_host, game.player_id.clone(), game.player_name.clone())
     };
-    if room.role == "guest" {
-        guest_send(&state, GuestMessage::Sync {
-            player_id: room.player_id.clone(),
-            player_name: name,
-        });
+    if !is_host {
+        guest_send(&state, GuestMessage::Sync { player_id, player_name });
     }
-    Ok(room)
+    Ok(())
 }
 
 #[tauri::command]
-fn leave_room(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
-    let player_id = state.game.lock().unwrap().player_id.clone();
-    guest_send(&state, GuestMessage::Leave { player_id });
-    let mut game = state.game.lock().unwrap();
-    *game = Game::default();
-    let room = public_state(&game);
-    emit_state(&app, &room);
+async fn leave_room(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
+    disconnect(&state).await;
+    let room = state.game.lock().unwrap().snapshot();
+    let _ = app.emit("room-state", &room);
     Ok(room)
+}
+
+/// Runs a host-only change and tells everyone about it.
+fn host_action(
+    app: &AppHandle,
+    state: &AppState,
+    action: impl FnOnce(&mut Game) -> Result<(), String>,
+) -> Result<RoomState, String> {
+    {
+        let mut game = state.game.lock().unwrap();
+        if !game.is_host {
+            return Err("Only the host can do that.".into());
+        }
+        action(&mut game)?;
+    }
+    Ok(publish(&state.room(app)))
 }
 
 #[tauri::command]
@@ -620,361 +877,104 @@ fn set_round_type(
     state: State<'_, AppState>,
     round_type: RoundType,
 ) -> Result<RoomState, String> {
-    let mut game = state.game.lock().unwrap();
-    if !game.is_host {
-        return Err("Only the host can change the game mode.".into());
-    }
-    if !matches!(game.phase, Phase::Lobby | Phase::GameOver) {
-        return Err("Change the game mode while in the lobby.".into());
-    }
+    host_action(&app, &state, |game| {
+        if !matches!(game.phase, Phase::Lobby | Phase::GameOver) {
+            return Err("Change the game mode while in the lobby.".into());
+        }
+        game.round_type = round_type;
+        Ok(())
+    })
+}
 
-    game.round_type = round_type;
-    let room = public_state(&game);
-    drop(game);
-    broadcast(&app, &state);
-    emit_state(&app, &room);
-    Ok(room)
+#[tauri::command]
+fn set_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    rounds: usize,
+    seconds: u64,
+    hangman: bool,
+    show_cover: bool,
+) -> Result<RoomState, String> {
+    host_action(&app, &state, |game| {
+        if !matches!(game.phase, Phase::Lobby | Phase::GameOver) {
+            return Err("Change settings in the lobby.".into());
+        }
+        game.round_count = rounds.clamp(1, 20);
+        game.round_seconds = seconds.clamp(10, 180);
+        game.hangman = hangman;
+        game.show_cover = show_cover;
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn back_to_lobby(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
+    host_action(&app, &state, |game| {
+        if !matches!(game.phase, Phase::GameOver) {
+            return Err("The game is still running.".into());
+        }
+        game.phase = Phase::Lobby;
+        game.reset_round();
+        game.players.iter_mut().for_each(|p| p.score = 0);
+        game.departed.clear();
+        Ok(())
+    })
 }
 
 #[tauri::command]
 fn start_game(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
-    let mut game = state.game.lock().unwrap();
-    if !game.is_host || game.players.is_empty() {
-        return Err("Only the host can start the game.".into());
-    }
-    game.round_index = 0;
-    game.guesses.clear();
-    if game.round_type == RoundType::Everyone {
-        begin_collecting(&mut game);
-    } else {
-        begin_choice(&mut game);
-    }
-    let room = public_state(&game);
-    drop(game);
-    broadcast(&app, &state);
-    emit_state(&app, &room);
-    Ok(room)
-}
-
-fn begin_choice(game: &mut Game) {
-    if game.round_index >= game.round_count {
-        game.phase = Phase::GameOver;
-        return;
-    }
-    let chooser = game.players[game.round_index % game.players.len()]
-        .id
-        .clone();
-    game.players
-        .iter_mut()
-        .for_each(|player| player.correct = false);
-    game.guesses.clear();
-    game.phase = Phase::Choosing {
-        chooser_id: chooser,
-    };
-}
-
-fn begin_collecting(game: &mut Game) {
-    if game.round_index >= game.round_count {
-        game.phase = Phase::GameOver;
-        return;
-    }
-    game.submitted.clear();
-    game.guesses.clear();
-    game.players
-        .iter_mut()
-        .for_each(|player| player.correct = false);
-    game.phase = Phase::Collecting {
-        end_at: now_ms() + game.round_seconds as u128 * 1000,
-        submitted: Vec::new(),
-    };
+    host_action(&app, &state, |game| {
+        game.round_index = 0;
+        game.players.iter_mut().for_each(|p| p.score = 0);
+        game.departed.clear();
+        game.begin_round();
+        Ok(())
+    })
 }
 
 #[tauri::command]
-fn choose_track(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    track: Track,
-) -> Result<RoomState, String> {
-    let mut game = state.game.lock().unwrap();
-    if game.is_host {
-        let player_id = game.player_id.clone();
-        match &game.phase {
-            Phase::Choosing { chooser_id } if *chooser_id == player_id => {
-                start_track(&mut game, track, player_id, 0, 1);
-            }
-            Phase::Collecting { .. } => {
-                submit_track(&mut game, player_id, track);
-            }
-            _ => return Ok(public_state(&game)),
-        }
-    } else {
-        guest_send(
-            &state,
-            GuestMessage::ChooseTrack {
-                player_id: game.player_id.clone(),
-                track,
-            },
-        );
-        drop(game);
-        return Ok(public_state(&state.game.lock().unwrap()));
+fn choose_track(app: AppHandle, state: State<'_, AppState>, track: Track) -> Result<RoomState, String> {
+    let (is_host, player_id) = {
+        let game = state.game.lock().unwrap();
+        (game.is_host, game.player_id.clone())
+    };
+    if is_host {
+        return host_action(&app, &state, |game| {
+            game.choose(player_id, track);
+            Ok(())
+        });
     }
-    let room = public_state(&game);
-    drop(game);
-    broadcast(&app, &state);
-    emit_state(&app, &room);
+    guest_send(&state, GuestMessage::ChooseTrack { player_id, track });
+    let room = state.game.lock().unwrap().snapshot();
     Ok(room)
 }
 
-fn submit_track(game: &mut Game, player_id: String, track: Track) {
-    if game.submitted.contains_key(&player_id) {
-        return;
-    }
-    game.submitted.insert(player_id.clone(), track);
-    if let Phase::Collecting { submitted, .. } = &mut game.phase {
-        if !submitted.contains(&player_id) {
-            submitted.push(player_id);
-        }
-    }
-    if game.submitted.len() == game.players.len() {
-        if let Some((owner_id, track)) = game.submitted.iter().next() {
-            let owner_id = owner_id.clone();
-            let track = track.clone();
-            let count = game.submitted.len();
-            start_track(game, track, owner_id, 0, count);
-        }
-    }
-}
-
-fn start_track(
-    game: &mut Game,
-    track: Track,
-    owner_id: String,
-    song_index: usize,
-    song_count: usize,
-) {
-    game.players
-        .iter_mut()
-        .for_each(|player| player.correct = false);
-    game.guesses.clear();
-    game.phase = Phase::Active {
-        owner_id,
-        track,
-        end_at: now_ms() + game.round_seconds as u128 * 1000,
-        duration: game.round_seconds as u128 * 1000,
-        song_index,
-        song_count,
-    };
-}
-
 #[tauri::command]
-fn submit_guess(
-    app: AppHandle,
-    state: State<'_, AppState>,
-    guess: String,
-) -> Result<RoomState, String> {
+fn submit_guess(app: AppHandle, state: State<'_, AppState>, guess: String) -> Result<RoomState, String> {
     let guess = guess.trim().to_string();
-    if guess.is_empty() {
-        return Ok(public_state(&state.game.lock().unwrap()));
-    }
-    if state.game.lock().unwrap().is_host {
-        handle_guess(
-            &app,
-            &state,
-            state.game.lock().unwrap().player_id.clone(),
-            guess,
-        );
-    } else if let Some(player_id) = Some(state.game.lock().unwrap().player_id.clone()) {
+    let (is_host, player_id) = {
+        let game = state.game.lock().unwrap();
+        (game.is_host, game.player_id.clone())
+    };
+    if !guess.is_empty() {
+        if is_host {
+            return host_action(&app, &state, |game| {
+                game.guess(player_id, guess);
+                Ok(())
+            });
+        }
         guest_send(&state, GuestMessage::Guess { player_id, guess });
     }
-    let room = public_state(&state.game.lock().unwrap());
-    Ok(room)
-}
-
-fn handle_guess(app: &AppHandle, state: &AppState, player_id: String, guess: String) {
-    let mut game = state.game.lock().unwrap();
-    let (owner_id, secret, end_at, duration) = match &game.phase {
-        Phase::Active {
-            owner_id,
-            track,
-            end_at,
-            duration,
-            ..
-        } => (owner_id.clone(), track.title.clone(), *end_at, *duration),
-        _ => return,
-    };
-    if player_id == owner_id || now_ms() >= end_at {
-        return;
-    }
-    let Some(player) = game
-        .players
-        .iter_mut()
-        .find(|player| player.id == player_id)
-    else {
-        return;
-    };
-    if player.correct {
-        return;
-    }
-    let correct = normalize(&guess) == normalize(&secret);
-    let player_name = player.name.clone();
-    if correct {
-        player.correct = true;
-        let remaining = end_at.saturating_sub(now_ms());
-        let ratio = remaining as f64 / duration.max(1) as f64;
-        player.score += 100 + (900.0 * ratio) as i32;
-    }
-    game.guesses.insert(
-        0,
-        Guess {
-            player_name,
-            text: guess,
-            correct,
-        },
-    );
-    let eligible: Vec<Player> = game
-        .players
-        .iter()
-        .filter(|player| player.id != owner_id)
-        .cloned()
-        .collect();
-    if eligible.iter().all(|player| player.correct) {
-        reveal(&mut game);
-    }
-    let room = public_state(&game);
-    drop(game);
-    broadcast(app, state);
-    emit_state(app, &room);
-}
-
-fn reveal(game: &mut Game) {
-    if let Phase::Active {
-        owner_id,
-        track,
-        song_index,
-        song_count,
-        ..
-    } = &game.phase
-    {
-        let owner_id = owner_id.clone();
-        let track = track.clone();
-        let song_index = *song_index;
-        let song_count = *song_count;
-        let correct_count = game.players.iter().filter(|player| player.correct).count();
-        if let Some(owner) = game.players.iter_mut().find(|player| player.id == owner_id) {
-            owner.score += correct_count as i32 * 50;
-        }
-        game.phase = Phase::Reveal {
-            track,
-            song_index,
-            song_count,
-        };
-    }
-}
-
-fn process_game_guess(game: &mut Game, player_id: String, guess: String) {
-    let (owner_id, secret, end_at, duration) = match &game.phase {
-        Phase::Active {
-            owner_id,
-            track,
-            end_at,
-            duration,
-            ..
-        } => (owner_id.clone(), track.title.clone(), *end_at, *duration),
-        _ => return,
-    };
-    if player_id == owner_id || now_ms() >= end_at {
-        return;
-    }
-    let Some(player) = game
-        .players
-        .iter_mut()
-        .find(|player| player.id == player_id)
-    else {
-        return;
-    };
-    if player.correct {
-        return;
-    }
-    let correct = normalize(&guess) == normalize(&secret);
-    let player_name = player.name.clone();
-    if correct {
-        player.correct = true;
-        let remaining = end_at.saturating_sub(now_ms());
-        let ratio = remaining as f64 / duration.max(1) as f64;
-        player.score += 100 + (900.0 * ratio) as i32;
-    }
-    game.guesses.insert(
-        0,
-        Guess {
-            player_name,
-            text: guess,
-            correct,
-        },
-    );
-    let eligible: Vec<Player> = game
-        .players
-        .iter()
-        .filter(|player| player.id != owner_id)
-        .cloned()
-        .collect();
-    if eligible.iter().all(|player| player.correct) {
-        reveal(game);
-    }
-}
-
-#[tauri::command]
-fn reveal_round(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
-    let mut game = state.game.lock().unwrap();
-    if game.is_host {
-        reveal(&mut game);
-    }
-    let room = public_state(&game);
-    drop(game);
-    broadcast(&app, &state);
-    emit_state(&app, &room);
+    let room = state.game.lock().unwrap().snapshot();
     Ok(room)
 }
 
 #[tauri::command]
 fn next_phase(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
-    let mut game = state.game.lock().unwrap();
-    match game.phase.clone() {
-        Phase::Reveal {
-            song_index,
-            song_count,
-            ..
-        } if game.round_type == RoundType::Everyone => {
-            let next = song_index + 1;
-            if next < song_count {
-                let entries: Vec<(String, Track)> = game
-                    .players
-                    .iter()
-                    .filter_map(|player| {
-                        game.submitted
-                            .get(&player.id)
-                            .cloned()
-                            .map(|track| (player.id.clone(), track))
-                    })
-                    .collect();
-                if let Some((owner_id, track)) = entries.get(next) {
-                    start_track(&mut game, track.clone(), owner_id.clone(), next, song_count);
-                }
-            } else {
-                game.round_index += 1;
-                begin_collecting(&mut game);
-            }
-        }
-        Phase::Reveal { .. } => {
-            game.round_index += 1;
-            begin_choice(&mut game);
-        }
-        _ => {}
-    }
-    let room = public_state(&game);
-    drop(game);
-    broadcast(&app, &state);
-    emit_state(&app, &room);
-    Ok(room)
+    host_action(&app, &state, |game| {
+        game.next();
+        Ok(())
+    })
 }
 
 #[tauri::command]
@@ -1014,10 +1014,11 @@ fn main() {
             leave_room,
             sync_room,
             set_round_type,
+            set_settings,
+            back_to_lobby,
             start_game,
             choose_track,
             submit_guess,
-            reveal_round,
             next_phase,
             search_tracks
         ])
@@ -1031,19 +1032,182 @@ mod tests {
 
     #[test]
     fn room_code_identity_is_case_insensitive() {
-        assert_eq!(
-            room_secret("abc123").public(),
-            room_secret("ABC123").public()
-        );
-        assert_ne!(
-            room_secret("abc123").public(),
-            room_secret("XYZ789").public()
-        );
+        assert_eq!(room_secret("abc123").public(), room_secret("ABC123").public());
+        assert_ne!(room_secret("abc123").public(), room_secret("XYZ789").public());
     }
 
     #[test]
     fn title_matching_is_normalized() {
-        assert_eq!(normalize("  Hey, Jude! "), "heyjude");
-        assert_eq!(normalize("Hey Jude"), normalize("hey-jude"));
+        assert!(title_matches("  hey jude! ", "Hey Jude - Remastered 2015"));
+        assert!(title_matches("stay", "Stay (feat. Someone)"));
+        assert!(!title_matches("wrong", "夜に駆ける"));
+    }
+
+    fn room(id: &str, host: bool) -> Room {
+        let mut game = Game {
+            is_host: host,
+            player_id: id.into(),
+            player_name: id.into(),
+            code: "TEST22".into(),
+            round_count: 2,
+            round_seconds: 30,
+            ..Game::default()
+        };
+        if host {
+            game.add_player(id.into(), id.into());
+        }
+        Room { game: Arc::new(Mutex::new(game)), peers: Peers::default(), emit: Arc::new(|_| {}) }
+    }
+
+    async fn until(room: &Room, check: impl Fn(&Game) -> bool) {
+        for _ in 0..200 {
+            if check(&room.game.lock().unwrap()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        panic!("state never arrived");
+    }
+
+    fn track(title: &str) -> Track {
+        Track { title: title.into(), artist: "a".into(), audio_url: "u".into(), cover_url: None }
+    }
+
+    /// Plays whole games over real Iroh connections (local, no relay).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn host_and_two_guests_play_both_modes() {
+        let host = room("host", true);
+        let server = Endpoint::builder(presets::Minimal)
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        tokio::spawn(serve(host.clone(), server.clone()));
+        let mut guests = Vec::new();
+        let picture = "data:image/jpeg;base64,AAAA";
+        assert_eq!(clean_avatar(Some("https://evil/x.png".into())), None);
+        let seen: Arc<Mutex<Vec<RoomState>>> = Arc::default();
+        for id in ["ann", "bob"] {
+            let mut guest = room(id, false);
+            guest.game.lock().unwrap().player_avatar = Some(picture.into());
+            let sink = seen.clone();
+            guest.emit = Arc::new(move |state| sink.lock().unwrap().push(state));
+            let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+            let (connection, _) =
+                connect_guest(guest.clone(), &endpoint, server.addr()).await.unwrap();
+            guests.push((guest, connection, endpoint));
+        }
+        let ids = ["host", "ann", "bob"];
+        for player in &host.game.lock().unwrap().players[1..] {
+            assert_eq!(player.avatar.as_deref(), Some(picture));
+        }
+        for mode in [RoundType::Classic, RoundType::Everyone] {
+            {
+                let mut game = host.game.lock().unwrap();
+                game.round_type = mode;
+                game.round_index = 0;
+                game.begin_round();
+            }
+            publish(&host);
+            let mut songs = 0;
+            loop {
+                let phase = host.game.lock().unwrap().phase.clone();
+                for (guest, ..) in &guests {
+                    let revision = host.game.lock().unwrap().revision;
+                    until(guest, |g| g.revision >= revision).await;
+                }
+                match phase {
+                    Phase::GameOver => break,
+                    Phase::Choosing { chooser_id, .. } => {
+                        host.game.lock().unwrap().choose(chooser_id, track("Song"));
+                    }
+                    Phase::Collecting { .. } => {
+                        // Guests submit over the network, the host locally.
+                        for ((_, connection, _), id) in guests.iter().zip(&ids[1..]) {
+                            let message = GuestMessage::ChooseTrack {
+                                player_id: id.to_string(),
+                                track: track("Song"),
+                            };
+                            send(connection.clone(), serde_json::to_string(&message).unwrap()).await;
+                        }
+                        host.game.lock().unwrap().choose("host".into(), track("Song"));
+                        until(&host, |g| matches!(g.phase, Phase::Active { .. })).await;
+                    }
+                    Phase::Active { owner_id, .. } => {
+                        songs += 1;
+                        host.game.lock().unwrap().guess("host".into(), "song".into());
+                        for ((_, connection, _), id) in guests.iter().zip(&ids[1..]) {
+                            let message = GuestMessage::Guess {
+                                player_id: id.to_string(),
+                                guess: "song".into(),
+                            };
+                            if owner_id != *id {
+                                send(connection.clone(), serde_json::to_string(&message).unwrap())
+                                    .await;
+                            }
+                        }
+                        until(&host, |g| matches!(g.phase, Phase::Reveal { .. })).await;
+                        for p in &host.game.lock().unwrap().players {
+                            assert!(p.gained > 0);
+                            assert_eq!(p.guess_ms.is_some(), p.id != owner_id);
+                        }
+                    }
+                    Phase::Reveal { .. } => host.game.lock().unwrap().next(),
+                    Phase::Lobby | Phase::Closed => panic!("left the game"),
+                }
+                publish(&host);
+            }
+            assert_eq!(songs, if mode == RoundType::Classic { 2 } else { 6 });
+        }
+        // Guests' windows get the hint, without the title.
+        {
+            let mut game = host.game.lock().unwrap();
+            game.hangman = true;
+            game.start_track("host".into(), track("Hey Jude"), 0, 1);
+        }
+        let revision = publish(&host).revision;
+        for (guest, ..) in &guests {
+            until(guest, |g| g.revision >= revision).await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        for id in ["ann", "bob"] {
+            let seen = seen.lock().unwrap();
+            let state = seen.iter().rev().find(|s| s.player_id == id).unwrap();
+            assert_eq!(state.hint.as_deref(), Some("___ ____"));
+            assert_eq!(state.role, "guest");
+            assert!(matches!(&state.phase, Phase::Active { track, .. } if track.title.is_empty()));
+        }
+
+        // Hints hide the answer, and an idle chooser is skipped.
+        {
+            let mut game = host.game.lock().unwrap();
+            game.hangman = true;
+            game.start_track("ann".into(), track("Hey Jude - Remastered"), 0, 1);
+            let state = game.snapshot();
+            assert_eq!(state.hint.as_deref(), Some("___ ____"));
+            assert!(matches!(state.phase, Phase::Active { track, .. } if track.title.is_empty()));
+            if let Phase::Active { end_at, .. } = &mut game.phase {
+                *end_at = now_ms();
+            }
+            assert_eq!(game.hint().unwrap().matches('_').count(), 3);
+            game.round_type = RoundType::Classic;
+            game.round_index = 0;
+            game.begin_choice();
+            game.expire();
+            assert_eq!(game.round_index, 1);
+            // Duplicate names are numbered, and a returning player keeps their score.
+            game.add_player("x".into(), "ANN".into());
+            assert_eq!(game.players.last().unwrap().name, "ANN 2");
+            game.players.last_mut().unwrap().score = 70;
+            game.remove_player("x");
+            game.add_player("y".into(), "ann 2".into());
+            assert_eq!(game.players.last().unwrap().score, 70);
+            game.remove_player("y");
+        }
+        // A guest dropping out is removed from the room.
+        guests[0].2.close().await;
+        until(&host, |g| g.players.len() == 2).await;
+        server.close().await;
+        until(&guests[1].0, |g| matches!(g.phase, Phase::Closed)).await;
     }
 }

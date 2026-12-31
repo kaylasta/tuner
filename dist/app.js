@@ -9,17 +9,152 @@ const state = {
   sound: true,
   audio: null,
   searchResults: [],
+  phaseKey: null,
+  preview: null,
+  clock: 0,
+  myPicks: {},
+  volume: Number(localStorage.getItem("volume") ?? 75) / 100,
 };
 
-setInterval(async () => {
-  if (!state.room) return;
+// Extra styles and controls are added here, so index.html needs no edits.
+document.head.insertAdjacentHTML("beforeend", '<link rel="stylesheet" href="./extras.css" />');
+$("#soundButton").insertAdjacentHTML("beforebegin",
+  `<input id="volume" type="range" min="0" max="100" value="${state.volume * 100}" aria-label="Volume" />`);
+$("#volume").addEventListener("input", (event) => {
+  state.volume = event.target.value / 100;
+  localStorage.setItem("volume", event.target.value);
+  state.sound = true;
+  applySound();
+});
+
+// Saved profile pictures, newest first.
+function stored(key, fallback) {
+  try { return JSON.parse(localStorage.getItem(key)) ?? fallback; } catch { return fallback; }
+}
+let avatars = stored("avatars", []);
+let avatar = stored("avatar", null);
+
+function saveAvatars() {
   try {
-    const room = await invoke("sync_room");
-    if (state.room && room.code) render(room);
+    localStorage.setItem("avatars", JSON.stringify(avatars));
+    localStorage.setItem("avatar", JSON.stringify(avatar));
   } catch (error) {
     console.error(error);
   }
-}, 2000);
+}
+
+function drawPickers() {
+  document.querySelectorAll(".avatar-picker").forEach((picker) => {
+    picker.innerHTML = `
+      <button type="button" data-avatar="-1" class="${avatar ? "" : "selected"}" title="No picture">—</button>
+      ${avatars.map((src, i) => `<button type="button" data-avatar="${i}" class="${src === avatar ? "selected" : ""}"><img src="${escapeHtml(src)}" alt="Saved picture ${i + 1}" /></button>`).join("")}
+      <label title="Add a photo">+<input type="file" accept="image/*" hidden /></label>`;
+  });
+}
+
+// Crop to a square and shrink, so it is quick to send to other players.
+async function addAvatar(file) {
+  try {
+    const image = await createImageBitmap(file);
+    const size = Math.min(image.width, image.height);
+    const canvas = document.createElement("canvas");
+    canvas.width = canvas.height = 96;
+    canvas.getContext("2d").drawImage(image, (image.width - size) / 2, (image.height - size) / 2, size, size, 0, 0, 96, 96);
+    avatar = canvas.toDataURL("image/jpeg", 0.8);
+    avatars = [avatar, ...avatars.filter((src) => src !== avatar)].slice(0, 6);
+    saveAvatars();
+    drawPickers();
+  } catch {
+    toast("Could not read that image");
+  }
+}
+
+for (const id of ["#hostName", "#guestName"]) {
+  $(id).parentElement.insertAdjacentHTML("afterend", '<div class="avatar-picker"></div>');
+}
+document.querySelectorAll(".avatar-picker").forEach((picker) => {
+  picker.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-avatar]");
+    if (!button) return;
+    avatar = avatars[Number(button.dataset.avatar)] ?? null;
+    saveAvatars();
+    drawPickers();
+  });
+  picker.addEventListener("change", (event) => {
+    if (event.target.files[0]) addAvatar(event.target.files[0]);
+  });
+});
+
+function face(player) {
+  return player?.avatar
+    ? `<img class="face" src="${escapeHtml(player.avatar)}" alt="" />`
+    : `<span class="face">${escapeHtml(initials(player?.name ?? "?"))}</span>`;
+}
+
+function applySound() {
+  const muted = !state.sound || state.volume === 0;
+  $("#soundButton").classList.toggle("muted", muted);
+  $("#soundButton").setAttribute("aria-label", muted ? "Unmute" : "Mute");
+  for (const audio of [state.audio, state.preview?.audio]) {
+    if (audio) {
+      audio.volume = state.volume;
+      audio.muted = muted;
+    }
+  }
+}
+$(".stage-copy").insertAdjacentHTML("beforeend", '<div id="roundResults"></div>');
+$(".record").insertAdjacentHTML("afterend", '<div id="coverBox" class="hidden"><img id="cover" alt="" /></div><div id="hint"></div>');
+$("#lobbySettings").insertAdjacentHTML("beforeend", `
+  <label>Rounds<input id="setRounds" type="number" min="1" max="20" /></label>
+  <label>Seconds<input id="setSeconds" type="number" min="10" max="180" /></label>
+  <label class="toggle"><input id="setHangman" type="checkbox" /> Hangman hints</label>
+  <label class="toggle"><input id="setCover" type="checkbox" /> Blurred cover</label>`);
+["#setRounds", "#setSeconds", "#setHangman", "#setCover"].forEach((id) => {
+  $(id).addEventListener("change", () => invoke("set_settings", {
+    rounds: Number($("#setRounds").value),
+    seconds: Number($("#setSeconds").value),
+    hangman: $("#setHangman").checked,
+    showCover: $("#setCover").checked,
+  }).catch((error) => toast(String(error))));
+});
+
+async function goHome() {
+  state.room = null;
+  state.phaseKey = null;
+  closePreview();
+  stopTrack();
+  await invoke("leave_room").catch(() => {});
+  $("#gameView").classList.add("hidden");
+  $("#homeView").classList.remove("hidden");
+}
+
+function ownerLabel(room, ownerId, name) {
+  if (ownerId === room.player_id) return "Your song";
+  return `${name ?? room.players.find((p) => p.id === ownerId)?.name ?? "A player"}'s song`;
+}
+
+function resultsTable(room, ownerId) {
+  const rows = [...room.players].sort((a, b) => b.gained - a.gained).map((p) => {
+    const how = p.id === ownerId ? "picked the song"
+      : p.guess_ms == null ? "didn't get it" : `${(p.guess_ms / 1000).toFixed(1)}s`;
+    return `<li><span>${face(p)}${escapeHtml(p.name)}</span><small>${how}</small><b>+${p.gained}</b></li>`;
+  });
+  return `<ul class="results">${rows.join("")}</ul>`;
+}
+
+function podium(players) {
+  const ranked = [...players].sort((a, b) => b.score - a.score);
+  const place = (p) => 1 + ranked.filter((o) => o.score > p.score).length;
+  // Shown as 2nd, 1st, 3rd from left to right.
+  const steps = [1, 0, 2].filter((i) => ranked[i]).map((i) => `
+    <div class="step place-${place(ranked[i])}">
+      ${face(ranked[i])}<span>${escapeHtml(ranked[i].name)}</span><small>${ranked[i].score}</small>
+      <div>${place(ranked[i])}</div>
+    </div>`).join("");
+  const rest = ranked.slice(3).map((p) =>
+    `<li><span>${place(p)}. ${face(p)}${escapeHtml(p.name)}</span><b>${p.score}</b></li>`).join("");
+  return `<div class="podium">${steps}</div><ul class="results">${rest}</ul>`;
+}
 
 function toast(message) {
   const element = $("#toast");
@@ -35,9 +170,7 @@ function showGame() {
 }
 
 function escapeHtml(value) {
-  const element = document.createElement("span");
-  element.textContent = value ?? "";
-  return element.innerHTML;
+  return String(value ?? "").replace(/[&<>"']/g, (ch) => `&#${ch.charCodeAt(0)};`);
 }
 
 function initials(name) {
@@ -48,19 +181,61 @@ function roundTypeLabel(roundType) {
   return roundType === "everyone" ? "Pass the mic" : "Classic";
 }
 
+// Updates only the countdown, so typing and search results are left alone.
+function tick() {
+  const room = state.room;
+  if (!room) return;
+  const phase = room.phase;
+  const remaining = Math.max(0, Math.ceil((phase.end_at - Date.now() - state.clock) / 1000));
+  if (phase.phase === "choosing") {
+    $("#stageText").textContent = `${remaining}s to pick`;
+    $("#selectionCount").textContent = `${remaining}s left`;
+    return;
+  }
+  if (phase.phase === "active") {
+    // Never fully sharp during the round: covers often show the title.
+    const left = Math.min(1, Math.max(0, (phase.end_at - Date.now() - state.clock) / phase.duration));
+    $("#cover").style.filter = `blur(${4 + 24 * left}px)`;
+  }
+  if (phase.phase === "collecting") {
+    $("#stageText").textContent = `${phase.submitted.length} of ${room.players.length} submitted · ${remaining}s`;
+    $("#selectionCount").textContent = `${remaining}s left`;
+  } else if (phase.phase === "active") {
+    $("#stageTitle").textContent = remaining > 0 ? `${remaining}s · Guess the song` : "Time's up";
+  }
+}
+setInterval(tick, 250);
+
+function hostButton(label, command) {
+  const button = $("#hostAction");
+  button.textContent = label;
+  button.classList.remove("hidden");
+  button.onclick = () => invoke(command).catch((error) => toast(String(error)));
+}
+
 function render(room) {
-  clearTimeout(render.timer);
-  const key = `${room.round_index}:${room.phase.phase}`;
-  if (key !== state.phaseKey) $("#trackResults").innerHTML = "";
+  const phase = room.phase;
+  const key = `${room.code}:${room.round_index}:${phase.phase}:${phase.song_index ?? ""}`;
+  if (key !== state.phaseKey) {
+    // A new step: clear the previous search and guess.
+    $("#trackResults").innerHTML = "";
+    $("#trackSearch").value = "";
+    $("#guessInput").value = "";
+    $("#selectionCount").textContent = "";
+    closePreview();
+  }
   state.phaseKey = key;
   state.room = room;
+  state.clock = room.now - Date.now();
   state.role = room.role;
   state.playerId = room.player_id;
+  const isHost = room.role === "host";
+
   $("#roomCodeLabel").textContent = room.code;
   $("#playerCount").textContent = room.players.length;
   $("#playerList").innerHTML = room.players.map((player) => `
     <li class="${player.correct ? "correct" : ""}">
-      <span class="player-avatar">${escapeHtml(initials(player.name))}</span>
+      <span class="player-avatar">${face(player)}</span>
       <span>${escapeHtml(player.name)}</span>
       ${player.host ? '<span class="host-tag">HOST</span>' : ""}
       <span class="player-score">${player.score}</span>
@@ -70,23 +245,30 @@ function render(room) {
   $("#pickPanel").classList.add("hidden");
   $("#guessForm").classList.add("hidden");
   $("#hostAction").classList.add("hidden");
-  $("#recordWrap").classList.remove("hidden");
   $("#lobbySettings").classList.add("hidden");
+  $("#recordWrap").classList.remove("hidden", "playing");
+  $(".record").classList.remove("hidden");
   $(".stage-copy").classList.remove("reveal");
-  $("#recordWrap").classList.remove("playing");
+  $(".stage-copy").style.backgroundImage = "";
   $("#roundKicker").textContent = "NOW PLAYING";
+  $("#roundResults").innerHTML = "";
+  $("#coverBox").classList.add("hidden");
+  $("#hint").textContent = "";
+  $("#setRounds").value = room.round_count;
+  $("#setSeconds").value = room.round_seconds;
+  $("#setHangman").checked = room.hangman;
+  $("#setCover").checked = room.show_cover;
+  $(".stage-copy").classList.remove("final");
   $("#lobbyRoundType").value = room.round_type;
+  if (phase.phase !== "active") stopTrack();
 
-  const phase = room.phase;
   if (phase.phase === "lobby") {
     $("#roundTitle").textContent = "Lobby";
     $("#stageTitle").textContent = "Waiting for the host";
     $("#stageText").textContent = `${roundTypeLabel(room.round_type)} · ${room.round_count} rounds · ${room.round_seconds} seconds`;
-    if (room.role === "host") $("#lobbySettings").classList.remove("hidden");
-    if (room.role === "host") {
-      $("#hostAction").textContent = "Start game";
-      $("#hostAction").classList.remove("hidden");
-      $("#hostAction").onclick = () => invoke("start_game").catch((error) => toast(String(error)));
+    if (isHost) {
+      $("#lobbySettings").classList.remove("hidden");
+      hostButton("Start game", "start_game");
     }
   } else if (phase.phase === "choosing") {
     const chooser = room.players.find((player) => player.id === phase.chooser_id);
@@ -96,111 +278,152 @@ function render(room) {
     if (phase.chooser_id === room.player_id) openPicker();
   } else if (phase.phase === "collecting") {
     $("#roundTitle").textContent = `Round ${room.round_index + 1} · Pick a song`;
-    $("#stageTitle").textContent = "Everyone choose a track";
-    const remaining = Math.max(0, Math.ceil((phase.end_at - Date.now()) / 1000));
-    $("#stageText").textContent = `${phase.submitted.length} of ${room.players.length} submitted · ${remaining}s`;
-    if (!phase.submitted.includes(room.player_id)) openPicker();
+    if (phase.submitted.includes(room.player_id)) {
+      closePreview();
+      $("#stageTitle").textContent = "Waiting for the other players";
+    } else {
+      $("#stageTitle").textContent = "Everyone choose a track";
+      openPicker();
+    }
   } else if (phase.phase === "active") {
-    const remaining = Math.max(0, Math.ceil((phase.end_at - Date.now()) / 1000));
     $("#roundTitle").textContent = room.round_type === "everyone"
       ? `Round ${room.round_index + 1} · Song ${phase.song_index + 1} of ${phase.song_count}`
       : `Round ${room.round_index + 1} of ${room.round_count}`;
-    $("#stageTitle").textContent = remaining > 0 ? `${remaining}s · Guess the song` : "Guess the song";
-    $("#stageText").textContent = "The faster the guess, the more points";
+    const isOwner = phase.owner_id === room.player_id;
+    $("#stageText").textContent = `${ownerLabel(room, phase.owner_id)} · ${isOwner ? "others are guessing" : "faster guesses score more"}`;
     $("#recordWrap").classList.add("playing");
     playTrack(phase.track.audio_url);
-    if (phase.owner_id !== room.player_id) $("#guessForm").classList.remove("hidden");
-    if (room.role === "host") {
-      $("#hostAction").textContent = "Reveal song";
-      $("#hostAction").classList.remove("hidden");
-      $("#hostAction").onclick = revealCurrent;
+    $("#hint").textContent = room.hint ?? "";
+    if (isOwner && state.myPicks[phase.track.audio_url]) {
+      $("#stageText").textContent += ` · ${state.myPicks[phase.track.audio_url]}`;
     }
+    if (room.show_cover && phase.track.cover_url) {
+      const url = phase.track.cover_url.replace("100x100", "600x600");
+      if ($("#cover").getAttribute("src") !== url) $("#cover").src = url;
+      $("#coverBox").classList.remove("hidden");
+      $(".record").classList.add("hidden");
+    }
+    if (!isOwner) $("#guessForm").classList.remove("hidden");
   } else if (phase.phase === "reveal") {
     $("#roundTitle").textContent = "Round complete";
-    $("#recordWrap").classList.add("hidden");
-    $(".stage-copy").classList.remove("reveal");
+    $(".record").classList.add("hidden");
     $("#stageTitle").textContent = phase.track.title;
-    $("#stageText").textContent = `by ${phase.track.artist}`;
-    const revealCopy = $(".stage-copy");
-    revealCopy.classList.add("reveal");
-    revealCopy.style.backgroundImage = phase.track.cover_url ? `url("${phase.track.cover_url}")` : "";
-    stopTrack();
-    if (room.role === "host") {
-      const isEveryone = room.round_type === "everyone";
-      const isFinalSong = isEveryone && phase.song_index + 1 >= phase.song_count;
-      const isLastClassic = !isEveryone && room.round_index + 1 >= room.round_count;
-      $("#hostAction").textContent = isEveryone
-        ? (isFinalSong ? "Finish round" : "Next song")
-        : (isLastClassic ? "Show final scores" : "Next round");
-      $("#hostAction").classList.remove("hidden");
-      $("#hostAction").onclick = () => invoke("next_phase").catch((error) => toast(String(error)));
+    $("#stageText").textContent = `by ${phase.track.artist} · ${ownerLabel(room, phase.owner_id, phase.owner_name)}`;
+    $("#roundResults").innerHTML = resultsTable(room, phase.owner_id);
+    const copy = $(".stage-copy");
+    copy.classList.add("reveal");
+    if (phase.track.cover_url) {
+      const cover = phase.track.cover_url.replace("100x100", "600x600");
+      copy.style.backgroundImage = `linear-gradient(transparent 35%, rgba(0,0,0,0.9)), url("${cover}")`;
+    }
+    if (isHost) {
+      const everyone = room.round_type === "everyone";
+      const lastSong = phase.song_index + 1 >= phase.song_count;
+      const lastRound = room.round_index + 1 >= room.round_count;
+      const label = everyone && !lastSong ? "Next song" : lastRound ? "Show final scores" : "Next round";
+      hostButton(label, "next_phase");
     }
   } else if (phase.phase === "gameover") {
-    const winner = [...room.players].sort((a, b) => b.score - a.score)[0];
+    const ranked = [...room.players].sort((a, b) => b.score - a.score);
+    const winners = ranked.filter((player) => player.score === ranked[0].score);
     $("#roundTitle").textContent = "Final scores";
-    $("#recordWrap").classList.remove("hidden");
-    $("#stageTitle").textContent = winner ? `${winner.name} wins!` : "Game complete";
-    $("#stageText").textContent = `${roundTypeLabel(room.round_type)} · ${room.players.map((player) => `${player.name} · ${player.score}`).join("   ")}`;
-    if (room.role === "host") $("#lobbySettings").classList.remove("hidden");
-    if (room.role === "host") {
-      $("#hostAction").textContent = "Play again";
-      $("#hostAction").classList.remove("hidden");
-      $("#hostAction").onclick = () => invoke("start_game").catch((error) => toast(String(error)));
+    $("#stageTitle").textContent = winners.length > 1 ? "It's a tie!" : `${ranked[0].name} wins!`;
+    $("#stageText").textContent = "";
+    $(".record").classList.add("hidden");
+    $(".stage-copy").classList.add("final");
+    $("#roundResults").innerHTML = podium(room.players);
+    if (isHost) {
+      $("#lobbySettings").classList.remove("hidden");
+      hostButton("Play again", "start_game");
+      const back = document.createElement("button");
+      back.className = "lobby-button";
+      back.textContent = "Back to lobby";
+      back.onclick = () => invoke("back_to_lobby").catch((error) => toast(String(error)));
+      $("#roundResults").appendChild(back);
     }
   }
 
   $("#guessHistory").innerHTML = room.guesses.slice(0, 8).map((guess) => `
     <span class="guess-pill ${guess.correct ? "correct" : ""}">
-      <strong>${escapeHtml(guess.player_name)}</strong>${escapeHtml(guess.text)}
+      ${face(room.players.find((p) => p.name === guess.player_name) ?? { name: guess.player_name })}<strong>${escapeHtml(guess.player_name)}</strong>${escapeHtml(guess.text)}
     </span>
   `).join("");
 
-  if (room.phase.phase === "active" || room.phase.phase === "collecting") {
-    render.setTimeout;
-  }
-}
-
-async function revealCurrent() {
-  try {
-    await invoke("reveal_round");
-  } catch (error) {
-    toast(String(error));
-  }
+  tick();
 }
 
 function openPicker() {
   $("#recordWrap").classList.add("hidden");
   $("#pickPanel").classList.remove("hidden");
-  $("#trackResults").innerHTML = "";
 }
 
 async function searchTracks() {
   const query = $("#trackSearch").value.trim();
   if (!query) return;
+  const key = state.phaseKey;
   $("#trackResults").innerHTML = '<p style="color:#a7abb5">Searching...</p>';
   try {
     const tracks = await invoke("search_tracks", { query });
+    if (key !== state.phaseKey) return;
     state.searchResults = tracks;
     $("#trackResults").innerHTML = tracks.map((track, index) => `
       <button class="track-result" data-track-index="${index}">
         ${track.cover_url ? `<img src="${escapeHtml(track.cover_url)}" alt="" />` : '<span></span>'}
         <span><strong>${escapeHtml(track.title)}</strong><small>${escapeHtml(track.artist)}</small></span>
-        <span class="pick-chip">Pick</span>
+        <span class="pick-chip">Preview</span>
       </button>
     `).join("") || '<p style="color:#a7abb5">No tracks found</p>';
   } catch (error) {
+    $("#trackResults").innerHTML = "";
     toast(String(error));
   }
 }
 
-async function chooseTrack(index) {
-  const track = state.searchResults[index];
-  if (!track) return;
-  try {
-    await invoke("choose_track", { track });
-  } catch (error) {
-    toast(String(error));
-  }
+function closePreview() {
+  if (!state.preview) return;
+  state.preview.audio.pause();
+  state.preview.dialog.remove();
+  state.preview = null;
+}
+
+// Click a song, hear what will be played, then confirm or go back.
+function previewTrack(track) {
+  closePreview();
+  const dialog = document.createElement("dialog");
+  dialog.className = "preview";
+  dialog.innerHTML = `
+    ${track.cover_url ? `<img src="${escapeHtml(track.cover_url)}" alt="" />` : ""}
+    <h3>${escapeHtml(track.title)}</h3>
+    <p>${escapeHtml(track.artist)}</p>
+    <audio controls></audio>
+    <div>
+      <button type="button" data-back>Back</button>
+      <button type="button" data-confirm>Confirm song</button>
+    </div>`;
+  const audio = dialog.querySelector("audio");
+  audio.src = track.audio_url;
+  state.preview = { dialog, audio };
+  applySound();
+
+  const confirm = dialog.querySelector("[data-confirm]");
+  dialog.querySelector("[data-back]").onclick = closePreview;
+  dialog.oncancel = closePreview;
+  confirm.onclick = async () => {
+    confirm.disabled = true;
+    audio.pause();
+    try {
+      state.myPicks[track.audio_url] = track.title;
+      await invoke("choose_track", { track });
+      closePreview();
+    } catch (error) {
+      confirm.disabled = false;
+      toast(String(error));
+    }
+  };
+
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  audio.play().catch(() => {});
 }
 
 function playTrack(url) {
@@ -209,9 +432,11 @@ function playTrack(url) {
   if (state.audio.src !== url) {
     state.audio.src = url;
     state.audio.loop = true;
-    state.audio.volume = 0.75;
   }
-  state.audio.play().catch(() => toast("Press the sound button to enable audio"));
+  applySound();
+  if (state.audio.paused) {
+    state.audio.play().catch(() => toast("Press the sound button to enable audio"));
+  }
 }
 
 function stopTrack() {
@@ -220,43 +445,31 @@ function stopTrack() {
   state.audio.currentTime = 0;
 }
 
-$("#createRoomButton").addEventListener("click", async () => {
+async function enterRoom(command, args) {
   try {
-    const room = await invoke("create_room", {
-      name: $("#hostName").value,
-      rounds: Number($("#roundCount").value),
-      seconds: Number($("#roundSeconds").value),
-    });
+    const room = await invoke(command, args);
     showGame();
-    render(room);
+    // A newer update may already have arrived through the listener.
+    if (state.room?.code !== room.code || state.room.revision <= room.revision) render(room);
   } catch (error) {
     toast(String(error));
   }
-});
+}
 
-$("#joinRoomButton").addEventListener("click", async () => {
-  try {
-    const room = await invoke("join_room", {
-      name: $("#guestName").value,
-      code: $("#roomCode").value,
-    });
-    showGame();
-    render(room);
-  } catch (error) {
-    toast(String(error));
-  }
-});
+$("#createRoomButton").addEventListener("click", () => enterRoom("create_room", {
+  name: $("#hostName").value,
+  avatar,
+  rounds: Number($("#roundCount").value),
+  seconds: Number($("#roundSeconds").value),
+}));
 
-$("#leaveButton").addEventListener("click", async () => {
-  state.room = null;
-  state.phaseKey = null;
-  clearTimeout(render.timer);
+$("#joinRoomButton").addEventListener("click", () => enterRoom("join_room", {
+  name: $("#guestName").value,
+  avatar,
+  code: $("#roomCode").value,
+}));
 
-  stopTrack();
-  await invoke("leave_room").catch(() => {});
-  $("#gameView").classList.add("hidden");
-  $("#homeView").classList.remove("hidden");
-});
+$("#leaveButton").addEventListener("click", goHome);
 
 $("#copyCode").addEventListener("click", async () => {
   await navigator.clipboard.writeText(state.room?.code || "");
@@ -264,9 +477,14 @@ $("#copyCode").addEventListener("click", async () => {
 });
 
 $("#soundButton").addEventListener("click", () => {
-  state.sound = !state.sound;
-  $("#soundButton").classList.toggle("muted", !state.sound);
-  if (!state.sound) stopTrack();
+  const muted = !state.sound || state.volume === 0;
+  state.sound = muted;
+  if (muted && state.volume === 0) {
+    state.volume = 0.75;
+    $("#volume").value = 75;
+  }
+  applySound();
+  if (state.sound && state.room?.phase.phase === "active") playTrack(state.room.phase.track.audio_url);
   toast(state.sound ? "Sound on" : "Sound off");
 });
 
@@ -287,7 +505,8 @@ $("#trackSearch").addEventListener("keydown", (event) => {
 });
 $("#trackResults").addEventListener("click", (event) => {
   const button = event.target.closest("[data-track-index]");
-  if (button) chooseTrack(Number(button.dataset.trackIndex));
+  const track = button && state.searchResults[Number(button.dataset.trackIndex)];
+  if (track) previewTrack(track);
 });
 
 $("#guessForm").addEventListener("submit", async (event) => {
@@ -304,6 +523,14 @@ $("#guessForm").addEventListener("submit", async (event) => {
 
 listen("room-state", ({ payload }) => {
   if (!payload.code) return;
+  if (payload.phase.phase === "closed") {
+    toast("Host disconnected");
+    goHome();
+    return;
+  }
   showGame();
   render(payload);
 }).catch((error) => toast(`Listener failed: ${error}`));
+
+drawPickers();
+applySound();

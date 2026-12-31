@@ -257,3 +257,13 @@ button:focus-visible { outline: 3px solid rgba(255, 118, 81, 0.45); outline-offs
 
 .toast { position: fixed; left: 50%; bottom: 18px; z-index: 30; transform: translate(-50%, 20px); opacity: 0; pointer-events: none; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); color: var(--paper); padding: 10px 14px; font-size: 13px; box-shadow: var(--shadow); transition: 180ms ease; }
 .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+.preview { width: 340px; border: 1px solid var(--line); border-radius: 14px; background: var(--panel); color: var(--paper); padding: 22px; text-align: center; }
+.preview::backdrop { background: rgba(0, 0, 0, 0.7); }
+.preview img { width: 140px; border-radius: 10px; }
+.preview p { color: var(--muted); }
+.preview audio { width: 100%; }
+.preview div { display: flex; justify-content: space-between; margin-top: 16px; }
+.preview button { border: 0; border-radius: 9px; padding: 10px 18px; background: var(--paper); color: var(--ink); font-weight: 800; }
+.preview [data-confirm] { background: var(--orange); }
+.stage-copy.reveal { background-size: cover; background-position: center; }
