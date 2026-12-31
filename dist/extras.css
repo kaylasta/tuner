@@ -48,3 +48,15 @@
 #soundButton { position: relative; }
 #soundButton.muted { color: var(--muted); }
 #soundButton.muted::after { content: ""; position: absolute; left: 7px; right: 7px; top: 50%; height: 2px; background: var(--orange); transform: rotate(-45deg); }
+
+#careerButton { margin: 0 0 0 auto; }
+.career { width: 520px; }
+.career dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.career dt { color: var(--muted); font-size: 11px; }
+.career dd { margin: 4px 0 0; font-size: 22px; font-weight: 900; }
+.career dl div, .career .results + button { display: block; margin-top: 0; }
+.career .results li { text-align: left; }
+.stage-copy.final .results b { grid-column: 3; white-space: nowrap; }
+.stage-copy.final .results li { grid-template-columns: 1fr auto auto; }
+.primary-button:disabled { opacity: 0.7; cursor: wait; }
+.spinner { width: 18px; height: 18px; border: 2px solid var(--ink); border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }

@@ -13,6 +13,9 @@ const state = {
   preview: null,
   clock: 0,
   myPicks: {},
+  lastClose: 0,
+  wasCorrect: false,
+  beeped: null,
   volume: Number(localStorage.getItem("volume") ?? 75) / 100,
 };
 
@@ -90,6 +93,92 @@ function face(player) {
     ? `<img class="face" src="${escapeHtml(player.avatar)}" alt="" />`
     : `<span class="face">${escapeHtml(initials(player?.name ?? "?"))}</span>`;
 }
+
+// Short synthesised effects, so there are no sound files to ship.
+const effects = {
+  correct: [660, 880, 1320],
+  close: [440, 466],
+  tick: [900],
+  reveal: [520, 390],
+  win: [523, 659, 784, 1047],
+};
+let audioContext;
+function sfx(name) {
+  if (!state.sound || !state.volume || !window.AudioContext) return;
+  audioContext ??= new AudioContext();
+  audioContext.resume();
+  effects[name].forEach((frequency, i) => {
+    const start = audioContext.currentTime + i * 0.11;
+    const tone = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    tone.frequency.value = frequency;
+    gain.gain.setValueAtTime(state.volume * 0.25, start);
+    gain.gain.exponentialRampToValueAtTime(0.001, start + 0.16);
+    tone.connect(gain).connect(audioContext.destination);
+    tone.start(start);
+    tone.stop(start + 0.17);
+  });
+}
+
+// Career history, kept on this computer.
+const emptyCareer = { games: 0, wins: 0, correct: 0, points: 0, awards: 0, fastest: null, matches: [], lastMatch: null };
+const getCareer = () => ({ ...emptyCareer, ...stored("career", {}) });
+
+function awards(players) {
+  const list = [];
+  const give = (title, value, format, lowest = false) => {
+    const values = players.map(value).filter((v) => v != null && (lowest || v > 0));
+    if (!values.length) return;
+    const best = (lowest ? Math.min : Math.max)(...values);
+    list.push({ title, detail: format(best), winners: players.filter((p) => value(p) === best) });
+  };
+  give("Fastest ears", (p) => p.stats.fastest_ms, (v) => `${(v / 1000).toFixed(1)}s guess`, true);
+  give("Music brain", (p) => p.stats.correct, (v) => `${v} correct`);
+  give("Crowd pleaser", (p) => p.stats.crowd, (v) => `${v} guesses on their songs`);
+  give("Nearly had it", (p) => p.stats.close, (v) => `${v} near misses`);
+  return list;
+}
+
+function recordMatch(room) {
+  const career = getCareer();
+  const me = room.players.find((p) => p.id === room.player_id);
+  if (!me || !room.match_id || career.lastMatch === room.match_id) return;
+  const place = 1 + room.players.filter((p) => p.score > me.score).length;
+  const won = place === 1 && me.score > 0 && room.players.length > 1;
+  const mine = awards(room.players).filter((a) => a.winners.includes(me)).length;
+  career.lastMatch = room.match_id;
+  career.games += 1;
+  career.wins += won ? 1 : 0;
+  career.correct += me.stats.correct;
+  career.points += me.score;
+  career.awards += mine;
+  if (me.stats.fastest_ms != null) career.fastest = Math.min(career.fastest ?? Infinity, me.stats.fastest_ms);
+  career.matches = [{ date: room.match_id, mode: room.round_type, place, players: room.players.length, score: me.score, correct: me.stats.correct }, ...career.matches].slice(0, 20);
+  try {
+    localStorage.setItem("career", JSON.stringify(career));
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+function showCareer() {
+  const c = getCareer();
+  const stats = [["Games", c.games], ["Wins", c.wins], ["Correct guesses", c.correct], ["Total points", c.points],
+    ["Awards", c.awards], ["Fastest guess", c.fastest == null ? "—" : `${(c.fastest / 1000).toFixed(1)}s`]];
+  const dialog = document.createElement("dialog");
+  dialog.className = "preview career";
+  dialog.innerHTML = `
+    <h3>Your career</h3>
+    <dl>${stats.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
+    <ul class="results">${c.matches.map((m) => `<li><span>${new Date(m.date).toLocaleDateString()} · ${roundTypeLabel(m.mode)}</span><small>#${m.place} of ${m.players} · ${m.correct} correct</small><b>${m.score}</b></li>`).join("") || "<li><span>No finished games yet</span></li>"}</ul>
+    <button type="button">Close</button>`;
+  dialog.querySelector("button").onclick = () => dialog.remove();
+  dialog.oncancel = () => dialog.remove();
+  document.body.appendChild(dialog);
+  dialog.showModal();
+}
+$(".topbar").insertAdjacentHTML("beforeend", '<button type="button" class="lobby-button" id="careerButton">Career</button>');
+$("#careerButton").addEventListener("click", showCareer);
 
 function applySound() {
   const muted = !state.sound || state.volume === 0;
@@ -187,6 +276,11 @@ function tick() {
   if (!room) return;
   const phase = room.phase;
   const remaining = Math.max(0, Math.ceil((phase.end_at - Date.now() - state.clock) / 1000));
+  const beep = `${state.phaseKey}:${remaining}`;
+  if (["active", "choosing", "collecting"].includes(phase.phase) && remaining >= 1 && remaining <= 5 && state.beeped !== beep) {
+    state.beeped = beep;
+    sfx("tick");
+  }
   if (phase.phase === "choosing") {
     $("#stageText").textContent = `${remaining}s to pick`;
     $("#selectionCount").textContent = `${remaining}s left`;
@@ -215,6 +309,11 @@ function hostButton(label, command) {
 
 function render(room) {
   const phase = room.phase;
+  const previous = state.room?.phase.phase;
+  if (previous && previous !== phase.phase) {
+    if (phase.phase === "reveal") sfx("reveal");
+    if (phase.phase === "gameover") sfx("win");
+  }
   const key = `${room.code}:${room.round_index}:${phase.phase}:${phase.song_index ?? ""}`;
   if (key !== state.phaseKey) {
     // A new step: clear the previous search and guess.
@@ -230,6 +329,14 @@ function render(room) {
   state.role = room.role;
   state.playerId = room.player_id;
   const isHost = room.role === "host";
+  const me = room.players.find((p) => p.id === room.player_id);
+  if ((me?.stats.close ?? 0) > state.lastClose) {
+    toast("So close!");
+    sfx("close");
+  }
+  state.lastClose = me?.stats.close ?? 0;
+  if (me?.correct && !state.wasCorrect && phase.phase === "active") sfx("correct");
+  state.wasCorrect = Boolean(me?.correct);
 
   $("#roomCodeLabel").textContent = room.code;
   $("#playerCount").textContent = room.players.length;
@@ -331,7 +438,9 @@ function render(room) {
     $("#stageText").textContent = "";
     $(".record").classList.add("hidden");
     $(".stage-copy").classList.add("final");
-    $("#roundResults").innerHTML = podium(room.players);
+    $("#roundResults").innerHTML = podium(room.players) + `<ul class="results">${awards(room.players).map((a) =>
+      `<li><span>${a.title}</span><small>${escapeHtml(a.winners.map((p) => p.name).join(", "))}</small><b>${a.detail}</b></li>`).join("")}</ul>`;
+    recordMatch(room);
     if (isHost) {
       $("#lobbySettings").classList.remove("hidden");
       hostButton("Play again", "start_game");
@@ -445,7 +554,11 @@ function stopTrack() {
   state.audio.currentTime = 0;
 }
 
-async function enterRoom(command, args) {
+async function enterRoom(command, args, button, busyText) {
+  const buttons = [$("#createRoomButton"), $("#joinRoomButton")];
+  const label = button.innerHTML;
+  buttons.forEach((b) => { b.disabled = true; });
+  button.innerHTML = `${busyText} <i class="spinner"></i>`;
   try {
     const room = await invoke(command, args);
     showGame();
@@ -453,6 +566,9 @@ async function enterRoom(command, args) {
     if (state.room?.code !== room.code || state.room.revision <= room.revision) render(room);
   } catch (error) {
     toast(String(error));
+  } finally {
+    button.innerHTML = label;
+    buttons.forEach((b) => { b.disabled = false; });
   }
 }
 
@@ -461,13 +577,13 @@ $("#createRoomButton").addEventListener("click", () => enterRoom("create_room", 
   avatar,
   rounds: Number($("#roundCount").value),
   seconds: Number($("#roundSeconds").value),
-}));
+}, $("#createRoomButton"), "Creating room…"));
 
 $("#joinRoomButton").addEventListener("click", () => enterRoom("join_room", {
   name: $("#guestName").value,
   avatar,
   code: $("#roomCode").value,
-}));
+}, $("#joinRoomButton"), "Joining…"));
 
 $("#leaveButton").addEventListener("click", goHome);
 

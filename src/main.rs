@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, State};
 
-const ALPN: &[u8] = b"tuner/room/2";
+const ALPN: &[u8] = b"songtune/room/2";
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 fn now_ms() -> u64 {
@@ -51,6 +51,30 @@ fn short_title(title: &str) -> &str {
     let short = title.split(['(', '[']).next().unwrap_or(title);
     let short = short.split(" - ").next().unwrap_or(short).trim();
     if short.is_empty() { title } else { short }
+}
+
+/// Within one typo (two for long titles).
+fn is_close(guess: &str, title: &str) -> bool {
+    let guess: Vec<char> = normalize(guess).chars().collect();
+    [title, short_title(title)].iter().any(|answer| {
+        let answer: Vec<char> = normalize(answer).chars().collect();
+        let allowed = match answer.len() {
+            0..=3 => return false,
+            4..=8 => 1,
+            _ => 2,
+        };
+        let mut row: Vec<usize> = (0..=answer.len()).collect();
+        for (i, g) in guess.iter().enumerate() {
+            let mut diagonal = row[0];
+            row[0] = i + 1;
+            for (j, a) in answer.iter().enumerate() {
+                let cost = (diagonal + usize::from(g != a)).min(row[j] + 1).min(row[j + 1] + 1);
+                diagonal = row[j + 1];
+                row[j + 1] = cost;
+            }
+        }
+        row[answer.len()] <= allowed
+    })
 }
 
 /// Pictures come from other players, so only accept small base64 JPEGs.
@@ -93,6 +117,18 @@ struct Player {
     /// Small JPEG data URL.
     #[serde(default)]
     avatar: Option<String>,
+    /// Totals for the current match, used for awards and career history.
+    #[serde(default)]
+    stats: Stats,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct Stats {
+    correct: u32,
+    fastest_ms: Option<u64>,
+    /// Correct guesses other people made on songs this player picked.
+    crowd: u32,
+    close: u32,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -160,6 +196,7 @@ struct RoomState {
     show_cover: bool,
     hint: Option<String>,
     now: u64,
+    match_id: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -169,6 +206,7 @@ enum GuestMessage {
     Leave { player_id: String },
     Sync { player_id: String, player_name: String },
     ChooseTrack { player_id: String, track: Track },
+    Searched { tracks: Vec<Track> },
     Guess { player_id: String, guess: String },
 }
 
@@ -193,7 +231,11 @@ struct Game {
     hangman: bool,
     show_cover: bool,
     /// Scores of players who left, by lower-case name.
-    departed: HashMap<String, i32>,
+    departed: HashMap<String, (i32, Stats)>,
+    match_id: u64,
+    /// Each player's latest search results, and random songs for those who never searched.
+    candidates: HashMap<String, Vec<Track>>,
+    pool: Vec<Track>,
 }
 
 impl Game {
@@ -214,6 +256,7 @@ impl Game {
             show_cover: self.show_cover,
             hint: self.hint(),
             now: now_ms(),
+            match_id: self.match_id,
         }
     }
 
@@ -281,6 +324,7 @@ impl Game {
         self.guesses = room.guesses.clone();
         self.hangman = room.hangman;
         self.show_cover = room.show_cover;
+        self.match_id = room.match_id;
         true
     }
 
@@ -295,14 +339,14 @@ impl Game {
             name = format!("{base} {number}");
             number += 1;
         }
-        let score = self.departed.remove(&name.to_lowercase()).unwrap_or(0);
-        self.players.push(Player { id, name, score, host: false, correct: false, gained: 0, guess_ms: None, avatar: None });
+        let (score, stats) = self.departed.remove(&name.to_lowercase()).unwrap_or_default();
+        self.players.push(Player { id, name, score, host: false, correct: false, gained: 0, guess_ms: None, avatar: None, stats });
     }
 
     /// Removes a player and unsticks the round if the game was waiting on them.
     fn remove_player(&mut self, id: &str) {
         if let Some(p) = self.players.iter().find(|p| p.id == id) {
-            self.departed.insert(p.name.to_lowercase(), p.score);
+            self.departed.insert(p.name.to_lowercase(), (p.score, p.stats.clone()));
         }
         self.players.retain(|p| p.id != id);
         self.submitted.remove(id);
@@ -342,6 +386,7 @@ impl Game {
             return;
         }
         self.reset_round();
+        self.candidates.clear();
         let chooser_id = self.players[self.round_index % self.players.len()].id.clone();
         let end_at = now_ms() + self.round_seconds.max(60) * 1000;
         self.phase = Phase::Choosing { chooser_id, end_at };
@@ -353,11 +398,25 @@ impl Game {
             return;
         }
         self.submitted.clear();
+        self.candidates.clear();
         self.reset_round();
         self.phase = Phase::Collecting {
             end_at: now_ms() + self.round_seconds * 1000,
             submitted: Vec::new(),
         };
+    }
+
+    /// From the player's own search if they made one, otherwise completely random.
+    fn random_pick(&mut self, id: &str) -> Option<Track> {
+        let mut rng = rand::rng();
+        if let Some(list) = self.candidates.get(id).filter(|list| !list.is_empty()) {
+            return Some(list[rng.random_range(0..list.len())].clone());
+        }
+        if self.pool.is_empty() {
+            return None;
+        }
+        let index = rng.random_range(0..self.pool.len());
+        Some(self.pool.swap_remove(index))
     }
 
     fn choose(&mut self, player_id: String, track: Track) {
@@ -431,7 +490,14 @@ impl Game {
         if player.correct {
             return;
         }
+        // A near miss is only reported to the guesser: showing it would give the answer away.
+        if !correct && is_close(&guess, &track.title) {
+            player.stats.close += 1;
+            return;
+        }
         if correct {
+            player.stats.correct += 1;
+            player.stats.fastest_ms = Some(player.stats.fastest_ms.map_or(elapsed, |best| best.min(elapsed)));
             player.correct = true;
             player.gained = 100 + (900.0 * ratio) as i32;
             player.guess_ms = Some(elapsed);
@@ -464,6 +530,7 @@ impl Game {
         };
         let correct = self.players.iter().filter(|p| p.correct).count() as i32;
         if let Some(owner) = self.players.iter_mut().find(|p| p.id == owner_id) {
+            owner.stats.crowd += correct as u32;
             owner.gained = correct * 50;
             owner.score += owner.gained;
         }
@@ -498,14 +565,32 @@ impl Game {
     }
 
     fn expire(&mut self) {
-        match self.phase {
+        match self.phase.clone() {
             Phase::Active { .. } => self.reveal(),
-            Phase::Collecting { .. } => self.start_queue(),
-            Phase::Choosing { .. } => {
-                // The chooser is away: skip their turn.
-                self.round_index += 1;
-                self.begin_choice();
+            Phase::Collecting { submitted, .. } => {
+                let missing: Vec<String> = self
+                    .players
+                    .iter()
+                    .map(|p| p.id.clone())
+                    .filter(|id| !submitted.contains(id))
+                    .collect();
+                for id in missing {
+                    if let Some(track) = self.random_pick(&id) {
+                        self.choose(id, track);
+                    }
+                }
+                if matches!(self.phase, Phase::Collecting { .. }) {
+                    self.start_queue();
+                }
             }
+            Phase::Choosing { chooser_id, .. } => match self.random_pick(&chooser_id) {
+                Some(track) => self.choose(chooser_id, track),
+                None => {
+                    // Nothing to pick from (offline): skip the turn.
+                    self.round_index += 1;
+                    self.begin_choice();
+                }
+            },
             _ => {}
         }
     }
@@ -643,6 +728,11 @@ async fn serve(room: Room, endpoint: Endpoint) {
                                 game.choose(own.clone(), track);
                             }
                         }
+                        GuestMessage::Searched { tracks } => {
+                            if let Some(own) = &id {
+                                game.candidates.insert(own.clone(), tracks.into_iter().take(12).collect());
+                            }
+                        }
                         GuestMessage::Guess { guess, .. } => {
                             if let Some(own) = &id {
                                 game.guess(own.clone(), guess);
@@ -685,6 +775,7 @@ async fn connect_guest(
             gained: 0,
             guess_ms: None,
             avatar: game.player_avatar.clone(),
+            stats: Stats::default(),
         }
     };
     let join = serde_json::to_string(&GuestMessage::Join { player }).map_err(|e| e.to_string())?;
@@ -786,13 +877,14 @@ async fn create_room(
             round_count: rounds.clamp(1, 20),
             round_seconds: seconds.clamp(10, 180),
             round_type: round_type.unwrap_or_default(),
-            players: vec![Player { id: player_id, name, score: 0, host: true, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar) }],
+            players: vec![Player { id: player_id, name, score: 0, host: true, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar), stats: Stats::default() }],
             ..Game::default()
         };
     }
     *state.endpoint.lock().unwrap() = Some(endpoint.clone());
     let room = state.room(&app);
     tauri::async_runtime::spawn(serve(room.clone(), endpoint));
+    tauri::async_runtime::spawn(fill_pool(state.game.clone()));
     Ok(publish(&room))
 }
 
@@ -925,10 +1017,17 @@ fn back_to_lobby(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState
 fn start_game(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
     host_action(&app, &state, |game| {
         game.round_index = 0;
-        game.players.iter_mut().for_each(|p| p.score = 0);
+        game.players.iter_mut().for_each(|p| {
+            p.score = 0;
+            p.stats = Stats::default();
+        });
         game.departed.clear();
+        game.match_id = now_ms();
         game.begin_round();
         Ok(())
+    })
+    .inspect(|_| {
+        tauri::async_runtime::spawn(fill_pool(state.game.clone()));
     })
 }
 
@@ -977,14 +1076,13 @@ fn next_phase(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, S
     })
 }
 
-#[tauri::command]
-async fn search_tracks(query: String) -> Result<Vec<Track>, String> {
+async fn fetch_tracks(query: String, limit: u8) -> Result<Vec<Track>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit=12",
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit={limit}",
         urlencoding::encode(query)
     );
     let response = reqwest::get(url).await.map_err(|error| error.to_string())?;
@@ -1002,6 +1100,30 @@ async fn search_tracks(query: String) -> Result<Vec<Track>, String> {
             })
         })
         .collect();
+    Ok(tracks)
+}
+
+/// Keeps random songs ready for players who run out of time.
+async fn fill_pool(game: Arc<Mutex<Game>>) {
+    const TERMS: &[&str] = &["love", "night", "summer", "dance", "heart", "fire", "dream", "rock", "pop", "home", "baby", "time"];
+    let term = TERMS[rand::rng().random_range(0..TERMS.len())];
+    if let Ok(tracks) = fetch_tracks(term.into(), 50).await {
+        game.lock().unwrap().pool = tracks;
+    }
+}
+
+#[tauri::command]
+async fn search_tracks(state: State<'_, AppState>, query: String) -> Result<Vec<Track>, String> {
+    let tracks = fetch_tracks(query, 12).await?;
+    let (is_host, player_id) = {
+        let game = state.game.lock().unwrap();
+        (game.is_host, game.player_id.clone())
+    };
+    if is_host {
+        state.game.lock().unwrap().candidates.insert(player_id, tracks.clone());
+    } else {
+        guest_send(&state, GuestMessage::Searched { tracks: tracks.clone() });
+    }
     Ok(tracks)
 }
 
@@ -1023,7 +1145,7 @@ fn main() {
             search_tracks
         ])
         .run(tauri::generate_context!())
-        .expect("error while running tuner");
+        .expect("error while running Songtune");
 }
 
 #[cfg(test)]
@@ -1203,6 +1325,23 @@ mod tests {
             game.add_player("y".into(), "ann 2".into());
             assert_eq!(game.players.last().unwrap().score, 70);
             game.remove_player("y");
+        }
+        {
+            let mut game = host.game.lock().unwrap();
+            // So close: not shown to anyone else, and no points.
+            game.start_track("host".into(), track("Poker Face"), 0, 1);
+            game.guess("ann".into(), "pokr face".into());
+            assert_eq!(game.players[1].stats.close, 1);
+            assert!(game.guesses.is_empty() && !game.players[1].correct);
+            // Out of time: pick from the search if there was one, else from the pool.
+            game.pool = vec![track("Random")];
+            game.round_type = RoundType::Everyone;
+            game.round_index = 0;
+            game.begin_collecting();
+            game.candidates.insert("ann".into(), vec![track("Searched")]);
+            game.expire();
+            assert_eq!(game.submitted["ann"].title, "Searched");
+            assert!(game.submitted.values().any(|t| t.title == "Random"));
         }
         // A guest dropping out is removed from the room.
         guests[0].2.close().await;
