@@ -1,3 +1,5 @@
+#![windows_subsystem = "windows"]
+
 use iroh::{
     endpoint::{presets, Connection},
     Endpoint, EndpointAddr, SecretKey,
