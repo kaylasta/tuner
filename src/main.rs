@@ -12,7 +12,7 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, State};
 
-const ALPN: &[u8] = b"songtune/room/2";
+const ALPN: &[u8] = b"tuner/room/2";
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 fn now_ms() -> u64 {
@@ -1023,7 +1023,7 @@ fn main() {
             search_tracks
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Songtune");
+        .expect("error while running tuner");
 }
 
 #[cfg(test)]

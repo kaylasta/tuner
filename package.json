@@ -1,5 +1,5 @@
 {
-  "name": "songtune",
+  "name": "tuner",
   "private": true,
   "scripts": {
     "dev": "tauri dev",

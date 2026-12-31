@@ -1,6 +1,6 @@
-# Songtune
+# tuner
 
-Songtune is a native Rust desktop application built with Tauri.
+tuner is a native Rust desktop application built with Tauri.
 
 Rooms use Iroh peer-to-peer QUIC connections with public relay fallback. Players join
 with a six-character room code; no LAN discovery, dedicated relay setup, or port
@@ -22,9 +22,9 @@ npm run build
 
 Generated files:
 
-- Standalone app: `target\release\song-tune.exe`
-- NSIS installer: `target\release\bundle\nsis\Songtune_0.1.0_x64-setup.exe`
-- MSI installer: `target\release\bundle\msi\Songtune_0.1.0_x64_en-US.msi`
+- Standalone app: `target\release\tuner.exe`
+- NSIS installer: `target\release\bundle\nsis\tuner_0.1.0_x64-setup.exe`
+- MSI installer: `target\release\bundle\msi\tuner_0.1.0_x64_en-US.msi`
 
 ## Features
 
