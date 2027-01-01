@@ -60,3 +60,11 @@
 .stage-copy.final .results li { grid-template-columns: 1fr auto auto; }
 .primary-button:disabled { opacity: 0.7; cursor: wait; }
 .spinner { width: 18px; height: 18px; border: 2px solid var(--ink); border-top-color: transparent; border-radius: 50%; animation: spin 0.8s linear infinite; }
+.stage-copy.reveal { color: #fff; text-shadow: 0 1px 3px #000, 0 0 12px #000; }
+.stage-copy.reveal p, .stage-copy.reveal small { color: #e8e9ed; }
+.host-tag.ready { color: var(--green); }
+.host-action:disabled { opacity: 0.5; cursor: not-allowed; }
+#skipButton { margin: 0; user-select: none; touch-action: none; background: linear-gradient(var(--orange), var(--orange)) left / 0% 100% no-repeat; }
+#skipButton.holding { background-size: 100% 100%; transition: background-size 1.2s linear; color: var(--ink); }
+.preview label input { width: 100%; accent-color: var(--orange); }
+.preview div .lobby-button { margin: 0; cursor: pointer; }

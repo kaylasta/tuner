@@ -161,6 +161,18 @@ function recordMatch(room) {
   }
 }
 
+// Replaces the saved career. Only numbers and known text are accepted from the file.
+function importCareer(text) {
+  const data = JSON.parse(text, (key, v) =>
+    typeof v !== "string" || /^(classic|everyone)$/.test(v) || /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v) ? v : 0);
+  if (!Array.isArray(data.career?.matches) || !Array.isArray(data.avatars)) throw new Error("bad file");
+  avatars = data.avatars.filter((a) => typeof a === "string").slice(0, 6);
+  avatar = typeof data.avatar === "string" ? data.avatar : null;
+  localStorage.setItem("career", JSON.stringify(data.career));
+  saveAvatars();
+  drawPickers();
+}
+
 function showCareer() {
   const c = getCareer();
   const stats = [["Games", c.games], ["Wins", c.wins], ["Correct guesses", c.correct], ["Total points", c.points],
@@ -171,14 +183,50 @@ function showCareer() {
     <h3>Your career</h3>
     <dl>${stats.map(([label, value]) => `<div><dt>${label}</dt><dd>${value}</dd></div>`).join("")}</dl>
     <ul class="results">${c.matches.map((m) => `<li><span>${new Date(m.date).toLocaleDateString()} · ${roundTypeLabel(m.mode)}</span><small>#${m.place} of ${m.players} · ${m.correct} correct</small><b>${m.score}</b></li>`).join("") || "<li><span>No finished games yet</span></li>"}</ul>
-    <button type="button">Close</button>`;
-  dialog.querySelector("button").onclick = () => dialog.remove();
+    <div><button type="button" data-export>Export</button><label class="lobby-button">Import<input type="file" accept=".json" hidden /></label><button type="button" data-close>Close</button></div>`;
+  dialog.querySelector("[data-export]").onclick = async () => {
+    const data = JSON.stringify({ career: getCareer(), avatars, avatar, volume: state.volume });
+    try { toast(`Saved to ${await invoke("export_career", { data })}`); } catch (error) { toast(String(error)); }
+  };
+  dialog.querySelector("input").onchange = async (event) => {
+    try {
+      importCareer(await event.target.files[0].text());
+      dialog.remove();
+      showCareer();
+      toast("Career imported");
+    } catch {
+      toast("That isn't a tuner career file");
+    }
+  };
+  dialog.querySelector("[data-close]").onclick = () => dialog.remove();
   dialog.oncancel = () => dialog.remove();
   document.body.appendChild(dialog);
   dialog.showModal();
 }
 $(".topbar").insertAdjacentHTML("beforeend", '<button type="button" class="lobby-button" id="careerButton">Career</button>');
 $("#careerButton").addEventListener("click", showCareer);
+
+$(".bottom-bar").insertAdjacentHTML("beforeend",
+  '<button type="button" class="lobby-button hidden" id="skipButton">Hold to skip song</button><button type="button" class="primary-button host-action hidden" id="readyButton"></button>');
+$("#readyButton").onclick = () => {
+  const me = state.room.players.find((p) => p.id === state.room.player_id);
+  invoke("set_ready", { ready: !me.ready }).catch((error) => toast(String(error)));
+};
+let holdTimer;
+function cancelHold() {
+  clearTimeout(holdTimer);
+  $("#skipButton").classList.remove("holding");
+}
+$("#skipButton").addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  cancelHold();
+  $("#skipButton").classList.add("holding");
+  holdTimer = setTimeout(() => {
+    cancelHold();
+    invoke("reveal_round").catch((error) => toast(String(error)));
+  }, 1200);
+});
+for (const type of ["pointerup", "pointerleave", "pointercancel"]) $("#skipButton").addEventListener(type, cancelHold);
 
 function applySound() {
   const muted = !state.sound || state.volume === 0;
@@ -304,6 +352,8 @@ function hostButton(label, command) {
   const button = $("#hostAction");
   button.textContent = label;
   button.classList.remove("hidden");
+  button.disabled = command === "start_game" && state.room.players.some((p) => !p.host && !p.ready);
+  button.title = button.disabled ? "Waiting for everyone to ready up" : "";
   button.onclick = () => invoke(command).catch((error) => toast(String(error)));
 }
 
@@ -322,6 +372,7 @@ function render(room) {
     $("#guessInput").value = "";
     $("#selectionCount").textContent = "";
     closePreview();
+    cancelHold();
   }
   state.phaseKey = key;
   state.room = room;
@@ -344,7 +395,7 @@ function render(room) {
     <li class="${player.correct ? "correct" : ""}">
       <span class="player-avatar">${face(player)}</span>
       <span>${escapeHtml(player.name)}</span>
-      ${player.host ? '<span class="host-tag">HOST</span>' : ""}
+      ${player.host ? '<span class="host-tag">HOST</span>' : player.ready && ["lobby", "gameover"].includes(phase.phase) ? '<span class="host-tag ready">READY</span>' : ""}
       <span class="player-score">${player.score}</span>
     </li>
   `).join("");
@@ -353,6 +404,10 @@ function render(room) {
   $("#guessForm").classList.add("hidden");
   $("#hostAction").classList.add("hidden");
   $("#lobbySettings").classList.add("hidden");
+  $("#skipButton").classList.toggle("hidden", !(isHost && phase.phase === "active"));
+  const canReady = !isHost && ["lobby", "gameover"].includes(phase.phase);
+  $("#readyButton").classList.toggle("hidden", !canReady);
+  $("#readyButton").textContent = me?.ready ? "Ready ✓ (click to undo)" : "Ready up";
   $("#recordWrap").classList.remove("hidden", "playing");
   $(".record").classList.remove("hidden");
   $(".stage-copy").classList.remove("reveal");
@@ -399,7 +454,7 @@ function render(room) {
     const isOwner = phase.owner_id === room.player_id;
     $("#stageText").textContent = `${ownerLabel(room, phase.owner_id)} · ${isOwner ? "others are guessing" : "faster guesses score more"}`;
     $("#recordWrap").classList.add("playing");
-    playTrack(phase.track.audio_url);
+    playTrack(phase.track.audio_url, phase.track.start);
     $("#hint").textContent = room.hint ?? "";
     if (isOwner && state.myPicks[phase.track.audio_url]) {
       $("#stageText").textContent += ` · ${state.myPicks[phase.track.audio_url]}`;
@@ -421,7 +476,7 @@ function render(room) {
     copy.classList.add("reveal");
     if (phase.track.cover_url) {
       const cover = phase.track.cover_url.replace("100x100", "600x600");
-      copy.style.backgroundImage = `linear-gradient(transparent 35%, rgba(0,0,0,0.9)), url("${cover}")`;
+      copy.style.backgroundImage = `linear-gradient(rgba(0,0,0,0.55) 0%, rgba(0,0,0,0.92) 65%), url("${cover}")`;
     }
     if (isHost) {
       const everyone = room.round_type === "everyone";
@@ -505,12 +560,19 @@ function previewTrack(track) {
     <h3>${escapeHtml(track.title)}</h3>
     <p>${escapeHtml(track.artist)}</p>
     <audio controls></audio>
+    <label>Start song at <output>0s</output><input type="range" min="0" max="25" value="0" /></label>
     <div>
       <button type="button" data-back>Back</button>
       <button type="button" data-confirm>Confirm song</button>
     </div>`;
   const audio = dialog.querySelector("audio");
   audio.src = track.audio_url;
+  const slider = dialog.querySelector("input[type=range]");
+  slider.oninput = () => {
+    dialog.querySelector("output").textContent = `${slider.value}s`;
+    audio.currentTime = Number(slider.value);
+    audio.play().catch(() => {});
+  };
   state.preview = { dialog, audio };
   applySound();
 
@@ -522,7 +584,7 @@ function previewTrack(track) {
     audio.pause();
     try {
       state.myPicks[track.audio_url] = track.title;
-      await invoke("choose_track", { track });
+      await invoke("choose_track", { track: { ...track, start: Number(slider.value) } });
       closePreview();
     } catch (error) {
       confirm.disabled = false;
@@ -535,13 +597,16 @@ function previewTrack(track) {
   audio.play().catch(() => {});
 }
 
-function playTrack(url) {
+function playTrack(url, start = 0) {
   if (!state.sound || !url) return;
   if (!state.audio) state.audio = new Audio();
   if (state.audio.src !== url) {
     state.audio.src = url;
-    state.audio.loop = true;
+    state.audio.currentTime = start;
   }
+  const audio = state.audio;
+  audio.onended = () => { audio.currentTime = start; audio.play().catch(() => {}); };
+  if (audio.paused && audio.currentTime < start) audio.currentTime = start;
   applySound();
   if (state.audio.paused) {
     state.audio.play().catch(() => toast("Press the sound button to enable audio"));
@@ -585,7 +650,31 @@ $("#joinRoomButton").addEventListener("click", () => enterRoom("join_room", {
   code: $("#roomCode").value,
 }, $("#joinRoomButton"), "Joining…"));
 
-$("#leaveButton").addEventListener("click", goHome);
+function popup(html) {
+  const dialog = document.createElement("dialog");
+  dialog.className = "preview";
+  dialog.innerHTML = html;
+  dialog.oncancel = () => dialog.remove();
+  document.body.appendChild(dialog);
+  dialog.showModal();
+  return dialog;
+}
+
+$("#leaveButton").addEventListener("click", () => {
+  const dialog = popup("<h3>Leave this room?</h3><div><button data-stay>Stay</button><button data-confirm>Leave room</button></div>");
+  dialog.querySelector("[data-stay]").onclick = () => dialog.remove();
+  dialog.querySelector("[data-confirm]").onclick = () => { dialog.remove(); goHome(); };
+});
+
+// Clicking outside a pop-up closes it.
+document.addEventListener("click", (event) => {
+  const box = event.target;
+  if (!box.matches?.("dialog.preview")) return;
+  const r = box.getBoundingClientRect();
+  if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) {
+    box.dispatchEvent(new Event("cancel"));
+  }
+});
 
 $("#copyCode").addEventListener("click", async () => {
   await navigator.clipboard.writeText(state.room?.code || "");
@@ -600,7 +689,7 @@ $("#soundButton").addEventListener("click", () => {
     $("#volume").value = 75;
   }
   applySound();
-  if (state.sound && state.room?.phase.phase === "active") playTrack(state.room.phase.track.audio_url);
+  if (state.sound && state.room?.phase.phase === "active") playTrack(state.room.phase.track.audio_url, state.room.phase.track.start);
   toast(state.sound ? "Sound on" : "Sound off");
 });
 

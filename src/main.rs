@@ -12,9 +12,9 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
-const ALPN: &[u8] = b"tuner/room/2";
+const ALPN: &[u8] = b"tuner/room/3";
 const MAX_MESSAGE: usize = 1024 * 1024;
 
 fn now_ms() -> u64 {
@@ -102,6 +102,9 @@ struct Track {
     artist: String,
     audio_url: String,
     cover_url: Option<String>,
+    /// Seconds into the preview where playback starts.
+    #[serde(default)]
+    start: f64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -111,6 +114,8 @@ struct Player {
     score: i32,
     host: bool,
     correct: bool,
+    #[serde(default)]
+    ready: bool,
     /// Points earned and time taken in the current round.
     #[serde(default)]
     gained: i32,
@@ -209,6 +214,7 @@ enum GuestMessage {
     Sync { player_id: String, player_name: String },
     ChooseTrack { player_id: String, track: Track },
     Searched { tracks: Vec<Track> },
+    Ready { ready: bool },
     Guess { player_id: String, guess: String },
 }
 
@@ -342,7 +348,7 @@ impl Game {
             number += 1;
         }
         let (score, stats) = self.departed.remove(&name.to_lowercase()).unwrap_or_default();
-        self.players.push(Player { id, name, score, host: false, correct: false, gained: 0, guess_ms: None, avatar: None, stats });
+        self.players.push(Player { id, name, score, host: false, ready: false, correct: false, gained: 0, guess_ms: None, avatar: None, stats });
     }
 
     /// Removes a player and unsticks the round if the game was waiting on them.
@@ -421,7 +427,8 @@ impl Game {
         Some(self.pool.swap_remove(index))
     }
 
-    fn choose(&mut self, player_id: String, track: Track) {
+    fn choose(&mut self, player_id: String, mut track: Track) {
+        track.start = track.start.clamp(0.0, 25.0);
         if !self.players.iter().any(|p| p.id == player_id) {
             return;
         }
@@ -735,6 +742,11 @@ async fn serve(room: Room, endpoint: Endpoint) {
                                 game.candidates.insert(own.clone(), tracks.into_iter().take(12).collect());
                             }
                         }
+                        GuestMessage::Ready { ready } => {
+                            if let Some(p) = game.players.iter_mut().find(|p| Some(&p.id) == id.as_ref()) {
+                                p.ready = ready;
+                            }
+                        }
                         GuestMessage::Guess { guess, .. } => {
                             if let Some(own) = &id {
                                 game.guess(own.clone(), guess);
@@ -773,6 +785,7 @@ async fn connect_guest(
             name: game.player_name.clone(),
             score: 0,
             host: false,
+            ready: false,
             correct: false,
             gained: 0,
             guess_ms: None,
@@ -879,7 +892,7 @@ async fn create_room(
             round_count: rounds.clamp(1, 20),
             round_seconds: seconds.clamp(10, 180),
             round_type: round_type.unwrap_or_default(),
-            players: vec![Player { id: player_id, name, score: 0, host: true, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar), stats: Stats::default() }],
+            players: vec![Player { id: player_id, name, score: 0, host: true, ready: false, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar), stats: Stats::default() }],
             ..Game::default()
         };
     }
@@ -1018,8 +1031,12 @@ fn back_to_lobby(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState
 #[tauri::command]
 fn start_game(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
     host_action(&app, &state, |game| {
+        if game.players.iter().any(|p| !p.host && !p.ready) {
+            return Err("Waiting for everyone to ready up.".into());
+        }
         game.round_index = 0;
         game.players.iter_mut().for_each(|p| {
+            p.ready = false;
             p.score = 0;
             p.stats = Stats::default();
         });
@@ -1071,6 +1088,27 @@ fn submit_guess(app: AppHandle, state: State<'_, AppState>, guess: String) -> Re
 }
 
 #[tauri::command]
+fn set_ready(state: State<'_, AppState>, ready: bool) {
+    guest_send(&state, GuestMessage::Ready { ready });
+}
+
+#[tauri::command]
+fn reveal_round(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
+    host_action(&app, &state, |game| {
+        game.reveal();
+        Ok(())
+    })
+}
+
+#[tauri::command]
+fn export_career(app: AppHandle, data: String) -> Result<String, String> {
+    let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+    let path = dir.join(format!("tuner-career-{}.json", now_ms()));
+    std::fs::write(&path, data).map_err(|e| e.to_string())?;
+    Ok(path.display().to_string())
+}
+
+#[tauri::command]
 fn next_phase(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
     host_action(&app, &state, |game| {
         game.next();
@@ -1078,13 +1116,13 @@ fn next_phase(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, S
     })
 }
 
-async fn fetch_tracks(query: String, limit: u8) -> Result<Vec<Track>, String> {
+async fn fetch_tracks(query: String, options: &str) -> Result<Vec<Track>, String> {
     let query = query.trim();
     if query.is_empty() {
         return Ok(Vec::new());
     }
     let url = format!(
-        "https://itunes.apple.com/search?term={}&media=music&entity=song&limit={limit}",
+        "https://itunes.apple.com/search?term={}&media=music&entity=song&{options}",
         urlencoding::encode(query)
     );
     let response = reqwest::get(url).await.map_err(|error| error.to_string())?;
@@ -1099,6 +1137,7 @@ async fn fetch_tracks(query: String, limit: u8) -> Result<Vec<Track>, String> {
                 artist: item["artistName"].as_str()?.to_string(),
                 audio_url: item["previewUrl"].as_str()?.to_string(),
                 cover_url: item["artworkUrl100"].as_str().map(str::to_string),
+                start: 0.0,
             })
         })
         .collect();
@@ -1107,16 +1146,31 @@ async fn fetch_tracks(query: String, limit: u8) -> Result<Vec<Track>, String> {
 
 /// Keeps random songs ready for players who run out of time.
 async fn fill_pool(game: Arc<Mutex<Game>>) {
-    const TERMS: &[&str] = &["love", "night", "summer", "dance", "heart", "fire", "dream", "rock", "pop", "home", "baby", "time"];
-    let term = TERMS[rand::rng().random_range(0..TERMS.len())];
-    if let Ok(tracks) = fetch_tracks(term.into(), 50).await {
-        game.lock().unwrap().pool = tracks;
+    const TERMS: &[&str] = &["love", "night", "summer", "dance", "heart", "fire", "dream", "rock", "pop", "home", "baby", "time",
+        "hip hop", "country", "jazz", "soul", "indie", "metal", "punk", "disco", "reggae", "blues", "folk", "funk",
+        "electronic", "r&b", "latin", "k-pop", "60s", "70s", "80s", "90s", "2000s", "2010s", "party", "road",
+        "rain", "sun", "moon", "girl", "boy", "city", "ocean", "gold", "wild", "forever", "tonight", "river"];
+    let mut pool = Vec::new();
+    for _ in 0..4 {
+        let term = TERMS[rand::rng().random_range(0..TERMS.len())];
+        if let Ok(tracks) = fetch_tracks(term.into(), "limit=50").await {
+            pool.extend(tracks);
+        }
+    }
+    if !pool.is_empty() {
+        game.lock().unwrap().pool = pool;
     }
 }
 
 #[tauri::command]
 async fn search_tracks(state: State<'_, AppState>, query: String) -> Result<Vec<Track>, String> {
-    let tracks = fetch_tracks(query, 12).await?;
+    let tracks = fetch_tracks(query.clone(), "limit=200").await?;
+    let mut tracks = tracks;
+    // If the artist pass fails, keep the general results.
+    let more = fetch_tracks(query, "limit=200&attribute=artistTerm").await.unwrap_or_default();
+    tracks.extend(more);
+    let mut seen = std::collections::HashSet::new();
+    tracks.retain(|t| seen.insert((normalize(&t.title), normalize(&t.artist))));
     let (is_host, player_id) = {
         let game = state.game.lock().unwrap();
         (game.is_host, game.player_id.clone())
@@ -1144,6 +1198,9 @@ fn main() {
             choose_track,
             submit_guess,
             next_phase,
+            set_ready,
+            reveal_round,
+            export_career,
             search_tracks
         ])
         .run(tauri::generate_context!())
@@ -1194,7 +1251,7 @@ mod tests {
     }
 
     fn track(title: &str) -> Track {
-        Track { title: title.into(), artist: "a".into(), audio_url: "u".into(), cover_url: None }
+        Track { title: title.into(), artist: "a".into(), audio_url: "u".into(), cover_url: None, start: 0.0 }
     }
 
     /// Plays whole games over real Iroh connections (local, no relay).
