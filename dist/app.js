@@ -397,6 +397,7 @@ function render(room) {
       <span>${escapeHtml(player.name)}</span>
       ${player.host ? '<span class="host-tag">HOST</span>' : player.ready && ["lobby", "gameover"].includes(phase.phase) ? '<span class="host-tag ready">READY</span>' : ""}
       <span class="player-score">${player.score}</span>
+      ${isHost && !player.host ? `<button type="button" class="make-host" data-host="${escapeHtml(player.id)}">Make host</button>` : ""}
     </li>
   `).join("");
 
@@ -532,7 +533,7 @@ async function searchTracks() {
     state.searchResults = tracks;
     $("#trackResults").innerHTML = tracks.map((track, index) => `
       <button class="track-result" data-track-index="${index}">
-        ${track.cover_url ? `<img src="${escapeHtml(track.cover_url)}" alt="" />` : '<span></span>'}
+        ${track.cover_url ? `<img src="${escapeHtml(track.cover_url)}" alt="" loading="lazy" />` : '<span></span>'}
         <span><strong>${escapeHtml(track.title)}</strong><small>${escapeHtml(track.artist)}</small></span>
         <span class="pick-chip">Preview</span>
       </button>
@@ -726,11 +727,40 @@ $("#guessForm").addEventListener("submit", async (event) => {
   }
 });
 
+let migrating = false;
+async function changeHost(command, args) {
+  if (migrating) return;
+  migrating = true;
+  toast("Changing host…");
+  try {
+    const room = await invoke(command, args);
+    if (state.room && state.room.revision <= room.revision) render(room);
+  } catch (error) {
+    if (state.room) {
+      toast(String(error));
+      // A rejected transfer leaves us hosting, so stay in the room.
+      if (command === "migrate_host" || String(error).includes("reconnect")) goHome();
+    }
+  } finally {
+    migrating = false;
+  }
+}
+
+$("#playerList").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-host]");
+  if (!button) return;
+  const playerId = button.dataset.host;
+  const name = state.room.players.find((p) => p.id === playerId)?.name;
+  const dialog = popup(`<h3>Make ${escapeHtml(name)} the host?</h3><p>A round in progress will restart.</p><div><button data-stay>Cancel</button><button data-confirm>Make host</button></div>`);
+  dialog.querySelector("[data-stay]").onclick = () => dialog.remove();
+  dialog.querySelector("[data-confirm]").onclick = () => { dialog.remove(); changeHost("transfer_host", { playerId }); };
+});
+
 listen("room-state", ({ payload }) => {
   if (!payload.code) return;
   if (payload.phase.phase === "closed") {
-    toast("Host disconnected");
-    goHome();
+    stopTrack();
+    changeHost("migrate_host");
     return;
   }
   showGame();

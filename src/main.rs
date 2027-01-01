@@ -204,6 +204,7 @@ struct RoomState {
     hint: Option<String>,
     now: u64,
     match_id: u64,
+    next_host: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -244,6 +245,8 @@ struct Game {
     /// Each player's latest search results, and random songs for those who never searched.
     candidates: HashMap<String, Vec<Track>>,
     pool: Vec<Track>,
+    next_host: Option<String>,
+    joined: std::collections::HashSet<String>,
 }
 
 impl Game {
@@ -265,6 +268,7 @@ impl Game {
             hint: self.hint(),
             now: now_ms(),
             match_id: self.match_id,
+            next_host: self.next_host.clone(),
         }
     }
 
@@ -333,6 +337,7 @@ impl Game {
         self.hangman = room.hangman;
         self.show_cover = room.show_cover;
         self.match_id = room.match_id;
+        self.next_host = room.next_host.clone();
         true
     }
 
@@ -367,6 +372,35 @@ impl Game {
                 }
             }
             Phase::Active { .. } => self.reveal_if_all_correct(),
+            _ => {}
+        }
+    }
+
+    /// Becomes host. An interrupted round restarts, because only the old host knew its songs.
+    fn take_over(&mut self) {
+        self.is_host = true;
+        if self.next_host.take().is_none() {
+            if let Some(old) = self.players.iter().find(|p| p.host) {
+                self.departed.insert(old.name.to_lowercase(), (old.score, old.stats.clone()));
+            }
+            self.players.retain(|p| !p.host);
+        }
+        for p in &mut self.players {
+            p.host = p.id == self.player_id;
+        }
+        self.revision += 1000;
+        self.timer = 0;
+        self.joined.clear();
+        match self.phase {
+            Phase::Active { .. } => {
+                self.players.iter_mut().for_each(|p| p.score -= p.gained);
+                self.begin_round();
+            }
+            Phase::Choosing { .. } | Phase::Collecting { .. } => self.begin_round(),
+            Phase::Reveal { .. } => {
+                self.round_index += 1;
+                self.begin_round();
+            }
             _ => {}
         }
     }
@@ -678,7 +712,7 @@ fn publish(room: &Room) -> RoomState {
                 tokio::time::sleep(Duration::from_millis(wait)).await;
                 let (done, changed) = {
                     let mut game = room.game.lock().unwrap();
-                    if game.deadline() != Some(end) {
+                    if !game.is_host || game.deadline() != Some(end) {
                         return;
                     }
                     if now_ms() >= end {
@@ -722,6 +756,7 @@ async fn serve(room: Room, endpoint: Endpoint) {
                     match message {
                         GuestMessage::Join { player } => {
                             let own = id.get_or_insert(player.id).clone();
+                            game.joined.insert(own.clone());
                             game.add_player(own.clone(), player.name);
                             if let Some(joined) = game.players.iter_mut().find(|p| p.id == own) {
                                 joined.avatar = clean_avatar(player.avatar);
@@ -758,6 +793,10 @@ async fn serve(room: Room, endpoint: Endpoint) {
             }
             // Only now is the guest gone.
             room.peers.lock().unwrap().remove(&key);
+            // After handing over, this game belongs to the new host.
+            if !room.game.lock().unwrap().is_host {
+                return;
+            }
             if let Some(id) = id {
                 room.game.lock().unwrap().remove_player(&id);
                 publish(&room);
@@ -833,8 +872,9 @@ async fn connect_guest(
             if game.code != code {
                 return;
             }
-            game.phase = Phase::Closed;
-            game.snapshot()
+            let mut state = game.snapshot();
+            state.phase = Phase::Closed;
+            state
         };
         (room.emit)(closed);
     });
@@ -855,6 +895,111 @@ async fn disconnect(state: &AppState) {
     if let Some(endpoint) = endpoint {
         endpoint.close().await;
     }
+}
+
+async fn try_join(app: &AppHandle, state: &AppState, code: &str, seconds: u64) -> Option<RoomState> {
+    let endpoint = Endpoint::builder(presets::N0).bind().await.ok()?;
+    let address = EndpointAddr::from(room_secret(code).public());
+    let attempt = connect_guest(state.room(app), &endpoint, address);
+    let (connection, joined) = tokio::time::timeout(Duration::from_secs(seconds), attempt).await.ok()?.ok()?;
+    if state.game.lock().unwrap().code != code {
+        return None;
+    }
+    *state.guest.lock().unwrap() = Some(connection);
+    *state.endpoint.lock().unwrap() = Some(endpoint);
+    Some(joined)
+}
+
+/// The chosen player (or the next in the list) hosts under the same code; the rest rejoin.
+#[tauri::command]
+async fn migrate_host(app: AppHandle, state: State<'_, AppState>) -> Result<RoomState, String> {
+    let (me, code, chosen, mut order) = {
+        let game = state.game.lock().unwrap();
+        let order: Vec<String> = game.players.iter().filter(|p| !p.host).map(|p| p.id.clone()).collect();
+        (game.player_id.clone(), game.code.clone(), game.next_host.clone(), order)
+    };
+    if let Some(id) = &chosen {
+        order.retain(|other| other != id);
+        order.insert(0, id.clone());
+    }
+    state.guest.lock().unwrap().take();
+    state.peers.lock().unwrap().clear();
+    let old = state.endpoint.lock().unwrap().take();
+    if let Some(endpoint) = old {
+        endpoint.close().await;
+    }
+    for id in order {
+        if state.game.lock().unwrap().code != code {
+            break;
+        }
+        if id != me {
+            for _ in 0..3 {
+                if let Some(joined) = try_join(&app, &state, &code, 20).await {
+                    return Ok(joined);
+                }
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+            continue;
+        }
+        // Unplanned: the old host may still be there and only our link dropped.
+        if chosen.is_none() {
+            if let Some(joined) = try_join(&app, &state, &code, 5).await {
+                return Ok(joined);
+            }
+        }
+        let endpoint = Endpoint::builder(presets::N0)
+            .secret_key(room_secret(&code))
+            .alpns(vec![ALPN.to_vec()])
+            .bind()
+            .await
+            .map_err(|e| e.to_string())?;
+        let _ = tokio::time::timeout(Duration::from_secs(10), endpoint.online()).await;
+        {
+            let mut game = state.game.lock().unwrap();
+            if game.code != code {
+                break;
+            }
+            game.take_over();
+        }
+        *state.endpoint.lock().unwrap() = Some(endpoint.clone());
+        let room = state.room(&app);
+        tauri::async_runtime::spawn(serve(room.clone(), endpoint));
+        tauri::async_runtime::spawn(fill_pool(state.game.clone()));
+        let later = room.clone();
+        tauri::async_runtime::spawn(async move {
+            // Drop anyone who never reconnected.
+            tokio::time::sleep(Duration::from_secs(75)).await;
+            {
+                let mut game = later.game.lock().unwrap();
+                if !game.is_host || game.code != code {
+                    return;
+                }
+                let gone: Vec<String> = game.players.iter()
+                    .filter(|p| !p.host && !game.joined.contains(&p.id))
+                    .map(|p| p.id.clone())
+                    .collect();
+                gone.iter().for_each(|id| game.remove_player(id));
+            }
+            publish(&later);
+        });
+        return Ok(publish(&room));
+    }
+    Err("Could not reconnect to the room.".into())
+}
+
+#[tauri::command]
+async fn transfer_host(app: AppHandle, state: State<'_, AppState>, player_id: String) -> Result<RoomState, String> {
+    host_action(&app, &state, |game| {
+        if !game.players.iter().any(|p| p.id == player_id && !p.host) {
+            return Err("That player has left.".into());
+        }
+        game.next_host = Some(player_id);
+        Ok(())
+    })?;
+    // Give the news time to arrive before closing.
+    tokio::time::sleep(Duration::from_millis(750)).await;
+    state.game.lock().unwrap().is_host = false;
+    migrate_host(app, state).await
 }
 
 #[tauri::command]
@@ -888,6 +1033,7 @@ async fn create_room(
             is_host: true,
             player_id: player_id.clone(),
             player_name: name.clone(),
+            player_avatar: clean_avatar(avatar.clone()),
             code,
             round_count: rounds.clamp(1, 20),
             round_seconds: seconds.clamp(10, 180),
@@ -1164,11 +1310,13 @@ async fn fill_pool(game: Arc<Mutex<Game>>) {
 
 #[tauri::command]
 async fn search_tracks(state: State<'_, AppState>, query: String) -> Result<Vec<Track>, String> {
-    let tracks = fetch_tracks(query.clone(), "limit=200").await?;
-    let mut tracks = tracks;
+    let (general, artist) = tokio::join!(
+        fetch_tracks(query.clone(), "limit=50"),
+        fetch_tracks(query, "limit=50&attribute=artistTerm")
+    );
+    let mut tracks = general?;
     // If the artist pass fails, keep the general results.
-    let more = fetch_tracks(query, "limit=200&attribute=artistTerm").await.unwrap_or_default();
-    tracks.extend(more);
+    tracks.extend(artist.unwrap_or_default());
     let mut seen = std::collections::HashSet::new();
     tracks.retain(|t| seen.insert((normalize(&t.title), normalize(&t.artist))));
     let (is_host, player_id) = {
@@ -1201,6 +1349,8 @@ fn main() {
             set_ready,
             reveal_round,
             export_career,
+            migrate_host,
+            transfer_host,
             search_tracks
         ])
         .run(tauri::generate_context!())
@@ -1406,6 +1556,5 @@ mod tests {
         guests[0].2.close().await;
         until(&host, |g| g.players.len() == 2).await;
         server.close().await;
-        until(&guests[1].0, |g| matches!(g.phase, Phase::Closed)).await;
     }
 }

@@ -68,3 +68,6 @@
 #skipButton.holding { background-size: 100% 100%; transition: background-size 1.2s linear; color: var(--ink); }
 .preview label input { width: 100%; accent-color: var(--orange); }
 .preview div .lobby-button { margin: 0; cursor: pointer; }
+
+.make-host { border: 1px solid var(--line); border-radius: 6px; background: transparent; color: var(--muted); font-size: 10px; padding: 3px 6px; }
+.make-host:hover { color: var(--paper); border-color: var(--orange); }
