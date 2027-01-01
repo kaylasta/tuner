@@ -769,3 +769,39 @@ listen("room-state", ({ payload }) => {
 
 drawPickers();
 applySound();
+
+// Hover hints
+const HINTS = [
+  ["#createRoomButton", "Start a new room and get a code to share"],
+  ["#joinRoomButton", "Join a friend's room using their code"],
+  ["label:has(#roomCode)", "The 6-character code from the host"],
+  ["label:has(#roundCount), label:has(#setRounds)", "How many rounds to play (1 to 20)"],
+  ["label:has(#roundSeconds), label:has(#setSeconds)", "Time to guess each song (10 to 180 seconds)"],
+  ["label:has(#lobbyRoundType)", "Classic: one player picks each round. Pass the mic: everyone picks"],
+  ["label:has(#setHangman)", "Reveal some letters of the title as time passes"],
+  ["label:has(#setCover)", "Show a blurred album cover that slowly sharpens"],
+  [".avatar-picker [data-avatar]", "Use this picture"],
+  ["#careerButton", "See your stats, and export or import them"],
+  ["[data-export]", "Save your career and pictures to your Downloads folder"],
+  [".career label.lobby-button", "Load a saved file. This replaces your current career and pictures"],
+  ["[data-close]", "Close"],
+  ["#leaveButton", "Leave this room"],
+  ["#soundButton", "Mute or unmute"],
+  ["#volume", "Volume"],
+  ["#readyButton", "Tell the host whether you're ready to start"],
+  ["#skipButton", "Press and hold to reveal the answer now"],
+  [".make-host", "Hand host controls to this player"],
+  ["#hostAction", "Continue the game for everyone"],
+  ["#trackSearchButton", "Find songs by title or artist"],
+  [".track-result", "Listen before you choose"],
+  ["label:has(input[type=range])", "Choose where in the preview the song starts"],
+  ["[data-back]", "Go back to the search results"],
+  ["[data-back] ~ [data-confirm]", "Lock in this song"],
+  ["#guessForm button", "Send your guess (or press Enter)"],
+];
+document.addEventListener("pointerover", (event) => {
+  for (const [selector, hint] of HINTS) {
+    const element = event.target.closest(selector);
+    if (element && !element.title) element.title = hint;
+  }
+});
