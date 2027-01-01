@@ -19,7 +19,10 @@
         "decorations": true,
         "center": true
       }
-    ]
+    ],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https://*.mzstatic.com; media-src https://*.itunes.apple.com https://*.mzstatic.com; connect-src ipc: http://ipc.localhost"
+    }
   },
   "bundle": {
     "active": true,

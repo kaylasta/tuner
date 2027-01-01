@@ -755,6 +755,15 @@ async fn serve(room: Room, endpoint: Endpoint) {
                     let mut game = room.game.lock().unwrap();
                     match message {
                         GuestMessage::Join { player } => {
+                            let known = game.players.iter().any(|p| p.id == player.id);
+                            // Someone else's identity, or a full room: refuse.
+                            if id.is_none()
+                                && (player.id == game.player_id
+                                    || game.joined.contains(&player.id)
+                                    || (!known && game.players.len() >= 16))
+                            {
+                                break;
+                            }
                             let own = id.get_or_insert(player.id).clone();
                             game.joined.insert(own.clone());
                             game.add_player(own.clone(), player.name);
@@ -762,10 +771,7 @@ async fn serve(room: Room, endpoint: Endpoint) {
                                 joined.avatar = clean_avatar(player.avatar);
                             }
                         }
-                        GuestMessage::Sync { player_id, player_name } => {
-                            let own = id.get_or_insert(player_id).clone();
-                            game.add_player(own, player_name);
-                        }
+                        GuestMessage::Sync { .. } => {}
                         GuestMessage::Leave { .. } => break,
                         GuestMessage::ChooseTrack { track, .. } => {
                             if let Some(own) = &id {
@@ -1037,7 +1043,9 @@ async fn create_room(
             code,
             round_count: rounds.clamp(1, 20),
             round_seconds: seconds.clamp(10, 180),
-            round_type: round_type.unwrap_or_default(),
+            round_type: round_type.unwrap_or(RoundType::Everyone),
+            hangman: true,
+            show_cover: true,
             players: vec![Player { id: player_id, name, score: 0, host: true, ready: false, correct: false, gained: 0, guess_ms: None, avatar: clean_avatar(avatar), stats: Stats::default() }],
             ..Game::default()
         };
